@@ -10,9 +10,11 @@ and only the first is fully explained.
 
 1. **The firmware was wrong in several independent ways.** Wrong register
    addresses, a misread limits block that would have clamped the drive to 0.2 Hz,
-   a request pattern of 2 to 4 requests per second, and a single dropped frame
-   treated as a fatal fault. All confirmed against the drive and the SKI780
-   protocol document, and fixed.
+   a request pattern of 2 to 4 requests per second, a single dropped frame
+   treated as a fatal fault, and (found by code reading, high severity in the
+   standalone installation) log text that would be written onto the RS485 bus
+   whenever no USB host is attached. The first four were confirmed against the
+   drive and the SKI780 protocol document; all are fixed.
 2. **The drive's RS485 goes silent for minutes at a time, independent of what
    talks to it.** The ESP's own transceiver and a USB-RS485 adapter both saw it,
    and a power cycle of the drive cleared it each time. **The cause is not
@@ -35,7 +37,7 @@ All "before" lines are from `288b8ba`.
 | 6 | **Exception replies looked like timeouts.** Reads waited for the full expected length; a 5-byte exception frame never completed. | Reads of 0x3000 / 0x8000 returned exception 03 and were only visible through the Python probe. | Reply read by its length byte; exceptions reported as errors. |
 | 7 | **Stop semantics.** `set_run(false)` sent 5 (coast); the state machine assumes a decel ramp (valve bleed during `VFD_DECEL_MS`). Start order was run, then frequency; we tested frequency, then run. | Command 6 (decel stop) tested clean. | Normal stop = 6, faults = 5; the speed is sent before run. |
 | 8 | **Speed scaling implicit.** `Hz * 200` is only right when P0-10 is 50 Hz. | SKI780 doc: setpoint is a percentage of P0-10 in hundredths. | Scaled by the drive's own P0-10. |
-| 9 | **Logging could hit the bus.** `esp-println` default "auto" writes to UART0 when no USB host is seen; UART0 TX is the RS485 TX line. | `esp-println` source (`auto_printer::use_jtag`). Not observed on the bench (USB was always connected). | Cargo features: `jtag-serial` only. Verified by `cargo tree`. |
+| 9 | **HIGH severity for the real installation: log text on the Modbus bus.** `esp-println` default "auto" falls back to UART0 when no USB host is seen, and UART0 TX is the RS485 TX line. Powered from 24 V with no PC (the normal case), every log line (about 300 bytes per 500 ms tick, roughly a third of a 9600-baud bus) goes out on the bus, through the same FIFO as our requests, so it can also land inside a Modbus frame and corrupt it. | `esp-println` source (`auto_printer::use_jtag` checks a USB start-of-frame flag). **Found by code reading, not observed:** USB was always connected on the bench, so it cannot explain the silent periods. | Cargo features: `jtag-serial` only, verified with `cargo tree`. To confirm on hardware: run the old build from 24 V with a listener on the bus. |
 
 Not a cause, despite early suspicion: the async `write_all` / `flush` path
 (the monitor read worked through it), the 200 ms timeout, the 20 ms frame gap,
