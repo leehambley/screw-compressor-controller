@@ -12,8 +12,8 @@ use esp_hal::uart::{Config as UartConfig, Uart};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
-const QUIET_S: u64 = 120;
-const PERIOD_S: u64 = 30;
+const QUIET_S: u64 = 180;
+const PERIOD_S: u64 = 5;
 
 // 01 03 70 00 00 05 + CRC (monitor, 5 regs)
 const MON: [u8; 8] = [0x01, 0x03, 0x70, 0x00, 0x00, 0x05, 0x9f, 0x09];
