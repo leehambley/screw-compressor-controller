@@ -613,6 +613,17 @@ not to need the marker workaround at all. Left here only so a stray
   lines directly against a transmit attempt, and compare side-by-side
   against the known-working USB adapter (same PC, same VFD) before
   concluding it's the ground reference specifically.
+
+  **2026-12-05 bench session, USB side (`tools/vfd_probe.py`, read-only).**
+  Drive healthy, no fault on the keypad, Pd-00/01/02 = 5/3/1. CP2102
+  USB-RS485 adapter (its Windows driver had to be installed first). A/B in
+  the original orientation: no reply and no bytes at all, for addresses
+  1-247 at 9600 8N1 and for addr 1-3 across 2400-115200 and 8N1/8E1/8O1/8N2.
+  A/B swapped: garbage on every baud and format (`ff fe ff fe 00` style), not
+  a reply. That points at the swapped orientation idling the bus at the wrong
+  level, so the original polarity looks right. Still no valid frame from the
+  drive in either orientation; not yet re-tested with the RS485 GND connected
+  (white = A, grey = B, brown = GND).
 - Modbus RTU driver (`src/modbus.rs`), speed-loop PID (`src/pid.rs`),
   persistent starts/runtime counters (`src/storage.rs`), and the real
   state machine transition logic (`src/state_machine.rs`) are implemented
