@@ -621,9 +621,23 @@ not to need the marker workaround at all. Left here only so a stray
   1-247 at 9600 8N1 and for addr 1-3 across 2400-115200 and 8N1/8E1/8O1/8N2.
   A/B swapped: garbage on every baud and format (`ff fe ff fe 00` style), not
   a reply. That points at the swapped orientation idling the bus at the wrong
-  level, so the original polarity looks right. Still no valid frame from the
-  drive in either orientation; not yet re-tested with the RS485 GND connected
-  (white = A, grey = B, brown = GND).
+  level, so the original polarity looks right. Later the same day the drive
+  answered on address 1 at 9600 8N1 (white = A, grey = B, brown = GND, with
+  Pd-00..05 at their documented defaults 5/3/1/2 ms/0.0/1 = standard Modbus;
+  the Pd-02 address had been different before). So the USB adapter, cable and
+  drive settings are good, and the ESP's own comms error is the open problem.
+
+  **Register map worth re-checking (read-only evidence, nothing written).**
+  Reading 28672.. returned `[0, 5000, 5850, 0, 0]` with the drive stopped.
+  That matches the SKI780 protocol doc's U0 group at wire address 0x7000
+  (U0-00 running freq 0, U0-01 set freq 50.00 Hz, U0-02 bus voltage 585.0 V,
+  U0-03 output voltage, U0-04 output current), with no +1 offset. The
+  firmware reads from 28673, so it takes set freq as "running freq", bus
+  voltage as "current", and output voltage as "bus voltage". By the same doc,
+  1000H is the comms frequency setting (-10000..10000 = -100%..100%) and 2000H
+  is the run command, while `config.rs` uses 4097 and 8193 (one higher). The
+  SKI780 doc may differ from the SKI-70 here, so confirm on the drive before
+  any write test. Reads of 0x3000 and 0x8000 returned exception 03.
 - Modbus RTU driver (`src/modbus.rs`), speed-loop PID (`src/pid.rs`),
   persistent starts/runtime counters (`src/storage.rs`), and the real
   state machine transition logic (`src/state_machine.rs`) are implemented
