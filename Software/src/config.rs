@@ -47,7 +47,7 @@ pub const T_MOTOR_DERATE_FULL_C: f32 = 120.0;
 pub const T_MOTOR_FAULT_C: f32 = 130.0;
 
 // VFD speed limits (Hz) — nominal; actual limits are re-read at startup
-// from VFD registers 61453 (P0-12) / 61455 (P0-14).
+// from VFD registers P0-12 (upper limit) / P0-14 (lower limit).
 pub const VFD_FREQ_MIN_HZ: f32 = 35.0;
 pub const VFD_FREQ_MAX_HZ: f32 = 50.0;
 pub const VFD_FREQ_IDLE_HZ: f32 = 35.0;
@@ -185,16 +185,17 @@ pub const DRAIN_VALVE_ENERGISE_TO_OPEN: bool = false;
 // Modbus baud must match the SKI-70's Pd-00 (=5, 9600).
 pub const MODBUS_BAUD_RATE: u32 = 9600;
 
-// Modbus (SKI-70, empirically discovered register map)
+// Modbus (SKI-70). Verified on the drive 2026-12-05 over USB-RS485: wire
+// addresses equal the SKI780 protocol doc's hex addresses, with no +1 shift.
 pub const MODBUS_SLAVE_ADDR: u8 = 1;
-pub const MODBUS_CONTROL_WORD_REG: u16 = 8193; // 1 = run, 5 = stop
-pub const MODBUS_FREQ_SETPOINT_REG: u16 = 4097; // Hz * 200
-pub const MODBUS_MONITOR_BASE_REG: u16 = 28673; // freq/100, current/100, bus voltage/10
-// NOTE: corrected 2026-08-30 — these were swapped (P0-12 is MIN, P0-14 is
-// MAX, per the SKI-70 Modbus reference; the previous version of this file
-// had it backwards).
-pub const MODBUS_FREQ_MIN_REG: u16 = 61453; // P0-12
-pub const MODBUS_FREQ_MAX_REG: u16 = 61455; // P0-14
+pub const MODBUS_CONTROL_WORD_REG: u16 = 0x2000; // 1 = run forward, 5 = free stop, 6 = decel stop
+pub const MODBUS_FREQ_SETPOINT_REG: u16 = 0x1000; // % of max freq * 100, i.e. Hz * 200 at P0-10 = 50 Hz
+// 5 registers from U0-00: running freq/100, set freq/100, bus voltage/10,
+// output voltage, output current (0.01 A assumed; unit not confirmed).
+pub const MODBUS_MONITOR_BASE_REG: u16 = 0x7000;
+// P0-12 (upper limit) and P0-14 (lower limit), 0.01 Hz units. Read as a
+// 3-register block starting at P0-12; the middle register is P0-13.
+pub const MODBUS_FREQ_LIMITS_BASE_REG: u16 = 0xF00C;
 pub const MODBUS_MAX_REGS_PER_READ: u8 = 5; // hardware limitation of the SKI-70
 
 // VFD-side params confirmed set (2026-08-30): P0-02=2 (comms cmd source),

@@ -56,23 +56,25 @@ impl<'d> SkiVfd<'d> {
 
     /// Returns (running_freq_hz, output_current_a, bus_voltage_v).
     pub async fn read_monitor(&mut self) -> Result<(f32, f32, f32), ModbusError> {
-        let mut regs = [0u16; 3];
+        // U0-00 running freq, U0-01 set freq, U0-02 bus V, U0-03 output V,
+        // U0-04 output current.
+        let mut regs = [0u16; 5];
         self.read_holding_registers(config::MODBUS_MONITOR_BASE_REG, &mut regs)
             .await?;
         Ok((
             regs[0] as f32 / 100.0,
-            regs[1] as f32 / 100.0,
+            regs[4] as f32 / 100.0,
             regs[2] as f32 / 10.0,
         ))
     }
 
-    /// Returns (min_hz, max_hz), read at startup per CLAUDE.md.
+    /// Returns (min_hz, max_hz): the drive's lower (P0-14) and upper (P0-12)
+    /// frequency limits, read at startup.
     pub async fn read_freq_limits(&mut self) -> Result<(f32, f32), ModbusError> {
-        // 61453..=61455 spans 3 registers (min, unused, max) — one read.
-        let mut regs = [0u16; 3];
-        self.read_holding_registers(config::MODBUS_FREQ_MIN_REG, &mut regs)
+        let mut regs = [0u16; 3]; // P0-12, P0-13 (unused), P0-14
+        self.read_holding_registers(config::MODBUS_FREQ_LIMITS_BASE_REG, &mut regs)
             .await?;
-        Ok((regs[0] as f32 / 200.0, regs[2] as f32 / 200.0))
+        Ok((regs[2] as f32 / 100.0, regs[0] as f32 / 100.0))
     }
 
     async fn write_single_register(&mut self, reg: u16, value: u16) -> Result<(), ModbusError> {
