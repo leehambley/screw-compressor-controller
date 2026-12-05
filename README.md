@@ -105,15 +105,20 @@ Set these on the drive's keypad before connecting the controller. Typically: PRG
 |---|---|---|
 | P0-02 | 2 | Run/stop commands come from comms (Modbus). |
 | P0-03 | 9 | The speed setpoint comes from comms. |
-| P0-12 | 35 Hz | Minimum frequency. The firmware reads it at start-up and keeps to the tighter of this and its own 35 Hz. |
-| P0-14 | 50 Hz | Maximum frequency, also read at start-up. |
+| P0-10 | 50 Hz | Maximum frequency. The speed the controller sends is a percentage of this, so it must be read correctly: the firmware reads it at start-up. |
+| P0-12 | 50 Hz | Upper frequency limit, read at start-up (the firmware keeps to the tighter of this and its own 50 Hz). |
+| P0-14 | 0 Hz today | Lower frequency limit, read at start-up. The firmware enforces its own 35 Hz minimum regardless; setting this to 35 Hz is optional (check the manual for what the drive does below it). |
 | Pd-00 | 5 | 9600 baud. |
 | Pd-01 | 3 | 8N1 (8 data bits, no parity, 1 stop bit). |
 | Pd-02 | 1 | Modbus address 1. |
-| Accel / decel time | ≤ 5.5 s | The firmware assumes the motor is up to speed 5.5 s after a run command (`VFD_ACCEL_MS`). Parameter numbers are in the manual's P0 group. |
-| Comms timeout | 2–3 s, stop or fault | If the manual's Pd group has one, set it. The controller talks to the drive every 0.5 s, so silence longer than this means the controller or the cable has failed. |
+| Pd-03 | 2 ms | Response delay (factory value). |
+| Pd-05 | 1 | Standard Modbus. With 0 (non-standard) read replies carry an extra byte and the controller will not understand them. |
+| Accel / decel time | ≤ 5.5 s | The firmware assumes the motor is up to speed 5.5 s after a run command (`VFD_ACCEL_MS`). **The drive currently has 20 s (P0-17 and P0-18 = 200).** Set both to 55, or the start-assist valve closes too early. |
+| Comms timeout (Pd-04) | 0.0 today (off) | Once comms are reliable, about 10 s makes the drive fault (Err16) if the controller goes quiet. Routine traffic is about every 2 s. Confirm in the manual what the fault does to the motor before relying on it. |
 
-- **Recheck Pd-00..02 after a power cut.** They have been seen to reset. "VFD comms error" after an outage usually means this.
+The full list of what the controller sends and how often is in [docs/modbus-spec.md](docs/modbus-spec.md).
+
+- **Recheck Pd-00..02 and Pd-05 after a power cut.** They have been seen to reset. "VFD comms error" after an outage usually means this.
 - Enter the motor nameplate data (and auto-tune, if offered) as the manual describes.
 
 **Hardware stop on X1 (optional).** The piggyback can also stop the motor without the firmware: J10 (DI, COM) is an optocoupler that conducts only while SAFE is high. SAFE needs the watchdog heartbeat and the over-temperature comparator to be OK. Only set these if J10 DI is wired to X1 and COM to the drive's GND:

@@ -3,7 +3,8 @@
 //! request/response exchange at a time. It knows nothing about *when* to
 //! talk: `vfd.rs` is the only caller and owns the schedule.
 //!
-//! Register map verified on the drive 2026-12-05, see CLAUDE.md.
+//! The spec is docs/modbus-spec.md; the register map was verified on the
+//! drive 2026-12-05.
 
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::Async;

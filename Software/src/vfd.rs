@@ -1,4 +1,5 @@
-//! The only code that talks to the SKI-70.
+//! The only code that talks to the SKI-70. Spec: docs/modbus-spec.md (keep
+//! the two in step).
 //!
 //! One task owns the UART and the Modbus driver; nothing else can reach it.
 //! The rest of the firmware states what it *wants* (`run`, `set_target_hz`,

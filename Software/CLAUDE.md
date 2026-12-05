@@ -295,8 +295,9 @@ const T_MOTOR_DERATE_START_C: f32 = 100.0; // begin reducing max VFD frequency �
 const T_MOTOR_DERATE_FULL_C: f32  = 120.0; // clamp to VFD_FREQ_MIN_HZ — NOT wired yet
 const T_MOTOR_FAULT_C: f32        = 130.0; // hard fault and stop — NOT wired yet (separate motor-winding probe, out of scope for now — only one rotor/oil probe is planned, see "Known firmware gap")
 
-// VFD speed limits (Hz) — nominal; actual limits read dynamically at
-// startup from VFD registers 61453/61455 (P0-12/P0-14)
+// VFD speed limits (Hz) — nominal; actual limits read dynamically from
+// the drive's P0-12 (upper) / P0-14 (lower) at 0xF00A..0xF00E, see
+// docs/modbus-spec.md
 const VFD_FREQ_MIN_HZ: f32 = 35.0; // minimum safe speed (~70%) — screw lube + motor cooling
 const VFD_FREQ_MAX_HZ: f32 = 50.0; // rated speed
 const VFD_FREQ_IDLE_HZ: f32 = 35.0;
@@ -387,20 +388,23 @@ transitions and periodically during `Running`, not continuously) — well
 within flash endurance over the controller's lifetime, so no ring-buffer
 wear-leveling was needed.
 
-## VFD Modbus (SKI-70, empirically discovered — not in manual)
+## VFD Modbus (SKI-70)
 
-- Serial: 9600 baud, 8N1, slave address 1
-- Control word: register 8193 (1 = run, 5 = stop)
-- Frequency setpoint: register 4097 (Hz × 200)
-- Monitoring: registers 28673+ (running freq ÷100, current ÷100, bus voltage ÷10)
-- Max 5 registers per read request (hardware limitation)
-- VFD frequency limits, read at startup: min frequency register 61453
-  (P0-12), max frequency register 61455 (P0-14) — corrected 2026-08-30,
-  was previously swapped in `config.rs`
-- VFD-side params confirmed set: P0-02=2 (comms cmd source), P0-03=9
-  (comms freq source), Pd-00=5 (9600 baud), Pd-01=3 (8N1), Pd-02=1 (slave
-  addr 1). These are Pd-params and **may reset on power-cycle** — reverify
-  after any outage before trusting comms.
+**The specification is `docs/modbus-spec.md`** (register map, scaling,
+timing, scheduling, failure behaviour, each statement tagged verified /
+vendor document / assumption). The history of how we got there, and what is
+still unknown, is `docs/postmortem-vfd-modbus.md`. Summary, verified on the
+drive 2026-12-05:
+
+- 9600 8N1, address 1, standard Modbus (Pd-05 = 1). P0-02 = 2, P0-03 = 9.
+- Run/stop word 0x2000 (1 run, 6 decel stop, 5 coast). Speed 0x1000 = % of
+  P0-10 x 100. Monitor 0x7000 x5. P0-10/12/14 at 0xF00A x5.
+- The old addresses in earlier versions of this file (8193, 4097, 28673,
+  61453/61455) were wrong; so was "P0-12 is min, P0-14 is max".
+- Only `src/vfd.rs` talks to the drive (`src/modbus.rs` is the framing
+  driver). Everything else uses `vfd::run / set_target_hz / stop / status`.
+- Pd params **may reset on power-cycle**: reverify Pd-00..02 and Pd-05 after
+  any outage before trusting comms.
 
 ## Breadboard build + new HMI (2026-10-29) — supersedes the PCB notes below where they conflict
 
@@ -587,7 +591,8 @@ not to need the marker workaround at all. Left here only so a stray
 
 ## Not yet done / open items
 
-- **Live VFD Modbus comms still not confirmed working (2026-09-09
+- **(Historical, old board, 2026-09-09; see the 2026-12-05 status below.)**
+  **Live VFD Modbus comms were not confirmed working (2026-09-09
   session)**, using the new `vfd-run-test` bin (`src/bin/vfd_run_test.rs` —
   flashes/boots standalone, reads freq limits, runs at VFD-reported min for
   10s, stops; add via `cargo run --bin vfd-run-test`). Two real bugs found
@@ -614,52 +619,18 @@ not to need the marker workaround at all. Left here only so a stray
   against the known-working USB adapter (same PC, same VFD) before
   concluding it's the ground reference specifically.
 
-  **2026-12-05 bench session, USB side (`tools/vfd_probe.py`, read-only).**
-  Drive healthy, no fault on the keypad, Pd-00/01/02 = 5/3/1. CP2102
-  USB-RS485 adapter (its Windows driver had to be installed first). A/B in
-  the original orientation: no reply and no bytes at all, for addresses
-  1-247 at 9600 8N1 and for addr 1-3 across 2400-115200 and 8N1/8E1/8O1/8N2.
-  A/B swapped: garbage on every baud and format (`ff fe ff fe 00` style), not
-  a reply. That points at the swapped orientation idling the bus at the wrong
-  level, so the original polarity looks right. Later the same day the drive
-  answered on address 1 at 9600 8N1 (white = A, grey = B, brown = GND, with
-  Pd-00..05 at their documented defaults 5/3/1/2 ms/0.0/1 = standard Modbus;
-  the Pd-02 address had been different before). So the USB adapter, cable and
-  drive settings are good, and the ESP's own comms error is the open problem.
-
-  **Register map worth re-checking (read-only evidence, nothing written).**
-  Reading 28672.. returned `[0, 5000, 5850, 0, 0]` with the drive stopped.
-  That matches the SKI780 protocol doc's U0 group at wire address 0x7000
-  (U0-00 running freq 0, U0-01 set freq 50.00 Hz, U0-02 bus voltage 585.0 V,
-  U0-03 output voltage, U0-04 output current), with no +1 offset. The
-  firmware reads from 28673, so it takes set freq as "running freq", bus
-  voltage as "current", and output voltage as "bus voltage". By the same doc,
-  1000H is the comms frequency setting (-10000..10000 = -100%..100%) and 2000H
-  is the run command, while `config.rs` uses 4097 and 8193 (one higher). The
-  SKI780 doc may differ from the SKI-70 here, so confirm on the drive before
-  any write test. Reads of 0x3000 and 0x8000 returned exception 03.
-
-  **Confirmed on the drive 2026-12-05 (motor run, 10 Hz, 5 s):** the
-  document addresses are right with no +1 shift (run 0x2000: 1 = forward,
-  6 = decel stop; frequency 0x1000 = % of max * 100; monitor 0x7000 x5; limits
-  P0-12 upper / P0-14 lower at 0xF00C). Drive accel/decel read 200 (about
-  20 s to 50 Hz), not the 5.5 s `VFD_ACCEL_MS` assumes.
-
-  **Open problem: the drive stops answering under steady polling.** Through
-  the ESP's own RS485 (SP3485, UART0, GPIO44 TX / GPIO43 RX), verified with
-  the `rs485-bridge` bin and `tools/vfd_probe.py`, the drive answers fine
-  after a power cycle. A raw blocking poller at 1 request/s got 110 good
-  replies, then nothing from t=188 s on, for the 150 s I kept polling. A
-  5 request/s poller got nothing for 112 s. A PC loop at 1 request every 2 s
-  was still answering after 240 requests (about 9 minutes). So it depends on
-  the polling rate, not a fixed count or uptime. Whether the drive recovers by
-  itself after quiet time is NOT established (it came back after about 2
-  minutes of silence, but the drive had been power-cycled around then). The
-  main firmware polls every 500 ms (`poll_vfd`), which is likely too fast.
-  Throttling the poll and re-testing recovery is the next step. Diagnostic
-  bins: `rs485-bridge` (transparent USB<->RS485), `modbus-poll` (raw,
-  read-only).
-- Modbus RTU driver (`src/modbus.rs`), speed-loop PID (`src/pid.rs`),
+  **2026-12-05 status (supersedes the notes above for everything except the
+  old-board history).** Through a USB-RS485 adapter and through the ESP's own
+  SP3485 the drive answers at 9600 8N1, address 1. The register map was wrong
+  in the firmware and is now verified (run 0x2000, speed 0x1000, monitor
+  0x7000, parameters 0xF00A); a 10 Hz motor run of 5 s worked. See
+  `docs/modbus-spec.md`. Still open: the drive's RS485 goes silent for
+  minutes at a time with any master and a drive power cycle clears it (cause
+  unknown, `docs/postmortem-vfd-modbus.md`); the new `src/vfd.rs` schedule
+  has not yet run on the real bus; the drive's accel/decel is 20 s against
+  the 5.5 s the firmware assumes. Diagnostic bins: `rs485-bridge`
+  (transparent USB<->RS485), `modbus-poll` (raw, read-only).
+- Modbus framing driver (`src/modbus.rs`), the single-owner VFD task (`src/vfd.rs`), speed-loop PID (`src/pid.rs`),
   persistent starts/runtime counters (`src/storage.rs`), and the real
   state machine transition logic (`src/state_machine.rs`) are implemented
   and wired into `main.rs`'s control loop (ADC_SAMPLE_MS cadence) —

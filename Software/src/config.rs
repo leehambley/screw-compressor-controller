@@ -198,8 +198,8 @@ pub const MODBUS_MONITOR_BASE_REG: u16 = 0x7000;
 pub const MODBUS_FREQ_PARAMS_BASE_REG: u16 = 0xF00A;
 pub const MODBUS_MAX_REGS_PER_READ: u8 = 5; // what we ask for; the SKI780 doc allows 12
 
-// VFD request schedule. `vfd.rs` is the only code that talks to the drive and
-// the only reader of these. The SKI-70's RS485 went silent for minutes at a
+// VFD request schedule (spec: docs/modbus-spec.md, section 6). `vfd.rs` is
+// the only code that talks to the drive and the only reader of these. The SKI-70's RS485 went silent for minutes at a
 // time under sustained polling at 1 request/s or faster; 1 request per 2 s
 // ran clean for 9+ minutes, so that is the ceiling for routine traffic.
 // Replies take ~20 ms, so the timeout is generous.
