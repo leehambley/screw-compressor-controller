@@ -56,13 +56,6 @@ pub const VFD_FREQ_IDLE_HZ: f32 = 35.0;
 pub const VFD_ACCEL_MS: u64 = 5500;
 pub const UNLOAD_STOP_MS: u64 = 2000;
 pub const VFD_DECEL_MS: u64 = 5500;
-// The SKI-70 stops answering under steady fast polling: bench runs at 1
-// request/s died after ~110 replies, 5/s never answered, 1 per 2 s ran 9+
-// minutes clean. Keep any two requests at least this far apart, write the
-// frequency less often than that, and don't repeat the stop command faster.
-pub const VFD_MIN_REQUEST_GAP_MS: u64 = 2000;
-pub const VFD_FREQ_WRITE_MS: u64 = 4000;
-pub const VFD_STOP_RETRY_MS: u64 = 4000;
 pub const P_BUILD_TIMEOUT_MS: u64 = 30_000;
 pub const IDLE_TIMEOUT_MS: u64 = 300_000;
 pub const ADC_SAMPLE_MS: u64 = 500;
@@ -200,10 +193,33 @@ pub const MODBUS_FREQ_SETPOINT_REG: u16 = 0x1000; // % of max freq * 100, i.e. H
 // 5 registers from U0-00: running freq/100, set freq/100, bus voltage/10,
 // output voltage, output current (0.01 A assumed; unit not confirmed).
 pub const MODBUS_MONITOR_BASE_REG: u16 = 0x7000;
-// P0-12 (upper limit) and P0-14 (lower limit), 0.01 Hz units. Read as a
-// 3-register block starting at P0-12; the middle register is P0-13.
-pub const MODBUS_FREQ_LIMITS_BASE_REG: u16 = 0xF00C;
-pub const MODBUS_MAX_REGS_PER_READ: u8 = 5; // hardware limitation of the SKI-70
+// P0-10 (maximum frequency), P0-12 (upper limit), P0-14 (lower limit), in
+// 0.01 Hz, read as one 5-register block (P0-11 and P0-13 are in between).
+pub const MODBUS_FREQ_PARAMS_BASE_REG: u16 = 0xF00A;
+pub const MODBUS_MAX_REGS_PER_READ: u8 = 5; // what we ask for; the SKI780 doc allows 12
+
+// VFD request schedule. `vfd.rs` is the only code that talks to the drive and
+// the only reader of these. The SKI-70's RS485 went silent for minutes at a
+// time under sustained polling at 1 request/s or faster; 1 request per 2 s
+// ran clean for 9+ minutes, so that is the ceiling for routine traffic.
+// Replies take ~20 ms, so the timeout is generous.
+pub const VFD_RESPONSE_TIMEOUT_MS: u64 = 300;
+// Minimum spacing before a start/stop command or the frequency write that
+// starts a run (rare, and a stop must not wait long).
+pub const VFD_CMD_GAP_MS: u64 = 250;
+// Minimum spacing before routine traffic: monitor, parameter reads and the
+// running-speed updates.
+pub const VFD_POLL_GAP_MS: u64 = 2000;
+pub const VFD_MONITOR_MS: u64 = 2000;
+// Running-speed update interval, and the smallest change worth sending.
+pub const VFD_FREQ_WRITE_MS: u64 = 4000;
+pub const VFD_FREQ_DEADBAND_HZ: f32 = 0.1;
+// A failed exchange is retried this many extra times, VFD_RETRY_BACKOFF_MS
+// apart; after that it keeps trying at VFD_POLL_GAP_MS.
+pub const VFD_RETRIES: u32 = 2;
+pub const VFD_RETRY_BACKOFF_MS: u64 = 500;
+// No good reply for this long = comms lost (a single dropped frame is not).
+pub const VFD_COMMS_LOST_MS: u64 = 8000;
 
 // VFD-side params confirmed set (2026-08-30): P0-02=2 (comms cmd source),
 // P0-03=9 (comms freq source), Pd-00=5 (9600 baud), Pd-01=3 (8N1),

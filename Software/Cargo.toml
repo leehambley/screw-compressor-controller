@@ -63,7 +63,10 @@ esp-bootloader-esp-idf = { version = "0.4", features = ["esp32s3"] }
 log = "0.4"
 # Interrupts must be off during flash writes (cache off: see storage.rs).
 critical-section = "1"
-esp-println = { version = "0.16", features = ["esp32s3", "log-04"] }
+# Log over USB-Serial-JTAG only. The default "auto" falls back to UART0 when no
+# USB host is seen, and UART0 is the RS485 TX line: every log line would go
+# out onto the Modbus bus whenever the board runs without a PC attached.
+esp-println = { version = "0.16", default-features = false, features = ["esp32s3", "log-04", "jtag-serial", "critical-section", "colors"] }
 esp-backtrace = { version = "0.18", features = [
     "esp32s3",
     "panic-handler",

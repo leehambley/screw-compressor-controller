@@ -15,6 +15,7 @@ mod state_machine;
 mod storage;
 mod ui;
 mod valve;
+mod vfd;
 
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
@@ -299,9 +300,12 @@ async fn main(spawner: Spawner) {
     .with_rx(peripherals.GPIO43)
     .into_async();
 
-    let vfd = SkiVfd::new(modbus_uart);
+    // From here the drive is reachable only through `vfd::task`: nothing else
+    // holds the UART or the driver, so there is one schedule and no way for
+    // two tasks to talk over each other.
+    spawner.spawn(vfd::task(SkiVfd::new(modbus_uart))).unwrap();
     let store = CounterStore::new(peripherals.FLASH);
-    let mut controller = Controller::new(vfd, store, solenoid_unload, solenoid_drain).await;
+    let mut controller = Controller::new(store, solenoid_unload, solenoid_drain);
 
     log::info!(
         "counters at boot: {} starts, {}s runtime, setpoint {:.1} bar",
@@ -349,7 +353,7 @@ async fn main(spawner: Spawner) {
                 let dt_s = now.duration_since(last_tick).as_millis() as f32 / 1000.0;
                 last_tick = now;
 
-                controller.poll_vfd().await;
+                controller.poll_vfd();
 
                 // A bad sensor only faults the machine once it's been asked
                 // to run (or is running). Stopped and idle, it's shown as a

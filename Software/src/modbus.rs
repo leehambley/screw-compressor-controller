@@ -1,8 +1,9 @@
-//! Modbus RTU master for the SAKO SKI-70 VFD, over an auto-direction
-//! TTL-RS485 module (breadboard build — the module keys its driver off the
-//! TX line itself, so there's no DE/RE pin to drive). Register map and
-//! timing per CLAUDE.md's "VFD Modbus" section — empirically discovered,
-//! not in the manual.
+//! Modbus RTU master for the SAKO SKI-70 through the Waveshare's onboard
+//! SP3485 (UART0, RC auto-direction). Framing, CRC and exactly one
+//! request/response exchange at a time. It knows nothing about *when* to
+//! talk: `vfd.rs` is the only caller and owns the schedule.
+//!
+//! Register map verified on the drive 2026-12-05, see CLAUDE.md.
 
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::Async;
@@ -10,24 +11,59 @@ use esp_hal::uart::Uart;
 
 use crate::config;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModbusError {
-    /// No response within the timeout window.
+    /// No complete reply within the response timeout.
     Timeout,
-    /// UART read/write failed.
+    /// UART write failed.
     Io,
-    /// Response too short to contain a valid frame.
-    ShortFrame,
     /// CRC16 mismatch.
     BadCrc,
-    /// Response didn't echo our slave address / function code, or the
-    /// VFD returned an exception response (function code with high bit set).
+    /// The drive answered with a Modbus exception (code attached).
+    Exception(u8),
+    /// A reply that isn't an answer to our request (wrong address, function
+    /// or length).
     UnexpectedResponse,
 }
 
-const MAX_FRAME_LEN: usize = 5 + 2 * config::MODBUS_MAX_REGS_PER_READ as usize;
+/// Run/stop commands, written to `MODBUS_CONTROL_WORD_REG`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Command {
+    Run,
+    StopDecel,
+    StopCoast,
+}
 
-const MIN_FRAME_GAP: Duration = Duration::from_millis(20);
+impl Command {
+    fn code(self) -> u16 {
+        match self {
+            Command::Run => 1,
+            Command::StopCoast => 5,
+            Command::StopDecel => 6,
+        }
+    }
+}
+
+/// U0-00..U0-04.
+#[derive(Debug, Clone, Copy)]
+pub struct Monitor {
+    pub running_hz: f32,
+    pub set_hz: f32,
+    pub bus_v: f32,
+    pub out_v: f32,
+    pub amps: f32,
+}
+
+/// P0-10 (maximum frequency), P0-12 (upper limit), P0-14 (lower limit).
+#[derive(Debug, Clone, Copy)]
+pub struct FreqParams {
+    pub max_hz: f32,
+    pub upper_hz: f32,
+    pub lower_hz: f32,
+}
+
+const MAX_REGS: usize = config::MODBUS_MAX_REGS_PER_READ as usize;
+const MAX_FRAME: usize = 5 + 2 * MAX_REGS;
 
 pub struct SkiVfd<'d> {
     uart: Uart<'d, Async>,
@@ -37,7 +73,7 @@ pub struct SkiVfd<'d> {
 
 impl<'d> SkiVfd<'d> {
     pub fn new(uart: Uart<'d, Async>) -> Self {
-        // One byte-time (11 bits: start + 8 data + stop) — see `transact`.
+        // One character: start + 8 data + stop = 11 bits.
         let byte_us = 11 * 1_000_000 / config::MODBUS_BAUD_RATE as u64;
         Self {
             uart,
@@ -46,181 +82,191 @@ impl<'d> SkiVfd<'d> {
         }
     }
 
-    /// Time since the last request/reply exchange with the drive finished.
+    /// Time since the last exchange with the drive finished (success or not).
     pub fn idle_for(&self) -> Duration {
         Instant::now() - self.last_activity
     }
 
-    pub async fn set_run(&mut self, run: bool) -> Result<(), ModbusError> {
-        let value = if run { 1 } else { 5 };
-        self.write_single_register(config::MODBUS_CONTROL_WORD_REG, value)
+    pub async fn command(&mut self, command: Command) -> Result<(), ModbusError> {
+        self.write_register(config::MODBUS_CONTROL_WORD_REG, command.code())
             .await
     }
 
-    pub async fn set_frequency_hz(&mut self, hz: f32) -> Result<(), ModbusError> {
-        let value = (hz * 200.0) as u16;
-        self.write_single_register(config::MODBUS_FREQ_SETPOINT_REG, value)
+    /// The setpoint is a percentage of the drive's maximum frequency (P0-10),
+    /// in hundredths of a percent.
+    pub async fn set_frequency(&mut self, hz: f32, max_hz: f32) -> Result<(), ModbusError> {
+        let fraction = if max_hz > 0.0 {
+            (hz / max_hz).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let value = (fraction * 10_000.0 + 0.5) as u16;
+        self.write_register(config::MODBUS_FREQ_SETPOINT_REG, value)
             .await
     }
 
-    /// Returns (running_freq_hz, output_current_a, bus_voltage_v).
-    pub async fn read_monitor(&mut self) -> Result<(f32, f32, f32), ModbusError> {
-        // U0-00 running freq, U0-01 set freq, U0-02 bus V, U0-03 output V,
-        // U0-04 output current.
-        let mut regs = [0u16; 5];
-        self.read_holding_registers(config::MODBUS_MONITOR_BASE_REG, &mut regs)
+    pub async fn read_monitor(&mut self) -> Result<Monitor, ModbusError> {
+        let mut r = [0u16; 5];
+        self.read_registers(config::MODBUS_MONITOR_BASE_REG, &mut r)
             .await?;
-        Ok((
-            regs[0] as f32 / 100.0,
-            regs[4] as f32 / 100.0,
-            regs[2] as f32 / 10.0,
-        ))
+        Ok(Monitor {
+            running_hz: r[0] as f32 / 100.0,
+            set_hz: r[1] as f32 / 100.0,
+            bus_v: r[2] as f32 / 10.0,
+            out_v: r[3] as f32,
+            amps: r[4] as f32 / 100.0,
+        })
     }
 
-    /// Returns (min_hz, max_hz): the drive's lower (P0-14) and upper (P0-12)
-    /// frequency limits, read at startup.
-    pub async fn read_freq_limits(&mut self) -> Result<(f32, f32), ModbusError> {
-        let mut regs = [0u16; 3]; // P0-12, P0-13 (unused), P0-14
-        self.read_holding_registers(config::MODBUS_FREQ_LIMITS_BASE_REG, &mut regs)
+    pub async fn read_freq_params(&mut self) -> Result<FreqParams, ModbusError> {
+        let mut r = [0u16; 5]; // P0-10 .. P0-14
+        self.read_registers(config::MODBUS_FREQ_PARAMS_BASE_REG, &mut r)
             .await?;
-        Ok((regs[2] as f32 / 100.0, regs[0] as f32 / 100.0))
+        Ok(FreqParams {
+            max_hz: r[0] as f32 / 100.0,
+            upper_hz: r[2] as f32 / 100.0,
+            lower_hz: r[4] as f32 / 100.0,
+        })
     }
 
-    async fn write_single_register(&mut self, reg: u16, value: u16) -> Result<(), ModbusError> {
-        let mut frame = [0u8; 8];
-        frame[0] = config::MODBUS_SLAVE_ADDR;
-        frame[1] = 0x06;
-        frame[2..4].copy_from_slice(&reg.to_be_bytes());
-        frame[4..6].copy_from_slice(&value.to_be_bytes());
-        let crc = crc16(&frame[..6]);
-        frame[6..8].copy_from_slice(&crc.to_le_bytes());
+    async fn write_register(&mut self, reg: u16, value: u16) -> Result<(), ModbusError> {
+        let mut req = [0u8; 8];
+        req[0] = config::MODBUS_SLAVE_ADDR;
+        req[1] = 0x06;
+        req[2..4].copy_from_slice(&reg.to_be_bytes());
+        req[4..6].copy_from_slice(&value.to_be_bytes());
+        let crc = crc16(&req[..6]);
+        req[6..8].copy_from_slice(&crc.to_le_bytes());
 
-        let mut response = [0u8; 8];
-        self.transact(&frame, &mut response).await?;
-
-        if response[..6] != frame[..6] {
+        let mut resp = [0u8; MAX_FRAME];
+        let n = self.exchange(&req, &mut resp).await?;
+        if n != 8 || resp[..6] != req[..6] {
             return Err(ModbusError::UnexpectedResponse);
         }
         Ok(())
     }
 
-    async fn read_holding_registers(
-        &mut self,
-        start_reg: u16,
-        out: &mut [u16],
-    ) -> Result<(), ModbusError> {
-        assert!(out.len() <= config::MODBUS_MAX_REGS_PER_READ as usize);
+    async fn read_registers(&mut self, start: u16, out: &mut [u16]) -> Result<(), ModbusError> {
+        assert!(out.len() <= MAX_REGS);
+        let mut req = [0u8; 8];
+        req[0] = config::MODBUS_SLAVE_ADDR;
+        req[1] = 0x03;
+        req[2..4].copy_from_slice(&start.to_be_bytes());
+        req[4..6].copy_from_slice(&(out.len() as u16).to_be_bytes());
+        let crc = crc16(&req[..6]);
+        req[6..8].copy_from_slice(&crc.to_le_bytes());
 
-        let count = out.len() as u16;
-        let mut frame = [0u8; 8];
-        frame[0] = config::MODBUS_SLAVE_ADDR;
-        frame[1] = 0x03;
-        frame[2..4].copy_from_slice(&start_reg.to_be_bytes());
-        frame[4..6].copy_from_slice(&count.to_be_bytes());
-        let crc = crc16(&frame[..6]);
-        frame[6..8].copy_from_slice(&crc.to_le_bytes());
-
-        let expected_len = 5 + 2 * out.len();
-        let mut response = [0u8; MAX_FRAME_LEN];
-        self.transact(&frame, &mut response[..expected_len]).await?;
-
-        if response[0] != config::MODBUS_SLAVE_ADDR
-            || response[1] != 0x03
-            || response[2] as usize != 2 * out.len()
-        {
+        let mut resp = [0u8; MAX_FRAME];
+        let n = self.exchange(&req, &mut resp).await?;
+        if n != 5 + 2 * out.len() || resp[2] as usize != 2 * out.len() {
             return Err(ModbusError::UnexpectedResponse);
         }
         for (i, reg) in out.iter_mut().enumerate() {
-            let hi = response[3 + 2 * i];
-            let lo = response[4 + 2 * i];
-            *reg = u16::from_be_bytes([hi, lo]);
+            *reg = u16::from_be_bytes([resp[3 + 2 * i], resp[4 + 2 * i]]);
         }
         Ok(())
     }
 
-    /// Write `request` (already CRC'd), then read exactly `response.len()`
-    /// bytes into it, verifying the trailing CRC16. Keeps a quiet gap after
-    /// the previous frame: the SKI-70 ignores a request that follows its own
-    /// reply by only a millisecond or so (RTU wants 3.5 character times).
-    async fn transact(&mut self, request: &[u8], response: &mut [u8]) -> Result<(), ModbusError> {
-        let since = Instant::now() - self.last_activity;
-        if since < MIN_FRAME_GAP {
-            Timer::after(MIN_FRAME_GAP - since).await;
-        }
-        let result = self.transact_inner(request, response).await;
+    /// One request and its reply. Returns the reply length; the reply is
+    /// validated (address, function, CRC) and exceptions become errors.
+    async fn exchange(
+        &mut self,
+        req: &[u8; 8],
+        resp: &mut [u8; MAX_FRAME],
+    ) -> Result<usize, ModbusError> {
+        let result = self.exchange_inner(req, resp).await;
         self.last_activity = Instant::now();
         result
     }
 
-    async fn transact_inner(
+    async fn exchange_inner(
         &mut self,
-        request: &[u8],
-        response: &mut [u8],
-    ) -> Result<(), ModbusError> {
+        req: &[u8; 8],
+        resp: &mut [u8; MAX_FRAME],
+    ) -> Result<usize, ModbusError> {
+        // Anything still in the FIFO is a late reply to something earlier.
         self.discard_rx();
-        // Blocking write + flush, as in the bench bridge that talked to the
-        // drive fine (the async write_all/flush path never got a reply).
+
         let mut sent = 0;
-        while sent < request.len() {
+        while sent < req.len() {
             sent += self
                 .uart
-                .write(&request[sent..])
+                .write(&req[sent..])
                 .map_err(|_| ModbusError::Io)?;
         }
         self.uart.flush().map_err(|_| ModbusError::Io)?;
-        // Auto-direction modules can hand our own transmission (or a glitch
-        // byte from the driver switching off) back on RO. The VFD waits at
-        // least 3.5 byte-times before answering, so after one byte-time
-        // anything in the FIFO is ours, not the reply.
+        // An auto-direction transceiver can hand our own bytes (or a glitch as
+        // its driver switches off) back on RO. The drive waits at least 3.5
+        // characters plus Pd-03 before answering, so after one character time
+        // whatever is in the FIFO is ours, not the reply.
         Timer::after(self.byte_time).await;
         self.discard_rx();
 
-        let deadline = Instant::now() + Duration::from_millis(300);
-        let mut filled = 0;
-        while filled < response.len() {
+        let deadline = Instant::now() + Duration::from_millis(config::VFD_RESPONSE_TIMEOUT_MS);
+        let mut have = 0;
+        // Address, function, and byte count (or exception code).
+        self.fill(resp, &mut have, 3, deadline).await?;
+        if resp[0] != req[0] {
+            return Err(ModbusError::UnexpectedResponse);
+        }
+        let total = if resp[1] == req[1] | 0x80 {
+            5
+        } else if resp[1] == req[1] {
+            match req[1] {
+                0x03 => 3 + resp[2] as usize + 2,
+                0x06 => 8,
+                _ => return Err(ModbusError::UnexpectedResponse),
+            }
+        } else {
+            return Err(ModbusError::UnexpectedResponse);
+        };
+        if total > MAX_FRAME {
+            return Err(ModbusError::UnexpectedResponse);
+        }
+        self.fill(resp, &mut have, total, deadline).await?;
+
+        let crc = u16::from_le_bytes([resp[total - 2], resp[total - 1]]);
+        if crc16(&resp[..total - 2]) != crc {
+            return Err(ModbusError::BadCrc);
+        }
+        if resp[1] & 0x80 != 0 {
+            return Err(ModbusError::Exception(resp[2]));
+        }
+        Ok(total)
+    }
+
+    /// Reads until `buf[..want]` is full or the deadline passes.
+    async fn fill(
+        &mut self,
+        buf: &mut [u8; MAX_FRAME],
+        have: &mut usize,
+        want: usize,
+        deadline: Instant,
+    ) -> Result<(), ModbusError> {
+        while *have < want {
             if Instant::now() >= deadline {
-                log::warn!(
-                    "modbus: timeout, tx {:02x?}, rx {}/{} bytes {:02x?}",
-                    request,
-                    filled,
-                    response.len(),
-                    &response[..filled]
-                );
+                log::debug!("modbus: timeout with {} of {} bytes {:02x?}", have, want, &buf[..*have]);
                 return Err(ModbusError::Timeout);
             }
-            // `read_buffered` reports (and clears) a latched framing/overflow
-            // error instead of reading, so an Err just means "try again".
-            match self.uart.read_buffered(&mut response[filled..]) {
-                Ok(n) => filled += n,
-                Err(e) => log::warn!("modbus: rx error {e:?}"),
+            // `read_buffered` reports (and clears) a latched framing or
+            // overflow error instead of reading, so an Err means "try again".
+            if let Ok(n) = self.uart.read_buffered(&mut buf[*have..want]) {
+                *have += n;
             }
-            if filled < response.len() {
+            if *have < want {
                 Timer::after(Duration::from_millis(1)).await;
             }
         }
-
-        if response.len() < 2 {
-            return Err(ModbusError::ShortFrame);
-        }
-        let (data, crc_bytes) = response.split_at(response.len() - 2);
-        let expected_crc = u16::from_le_bytes([crc_bytes[0], crc_bytes[1]]);
-        if crc16(data) != expected_crc {
-            return Err(ModbusError::BadCrc);
-        }
         Ok(())
     }
-}
 
-impl SkiVfd<'_> {
-    /// Empties the RX FIFO without waiting. Bounded: `read_buffered`
-    /// reports (and clears) a latched framing/overflow error instead of
-    /// reading, so a few passes are needed at most.
+    /// Empties the RX FIFO without waiting. Bounded, because a latched error
+    /// makes `read_buffered` return Err once before it reads again.
     fn discard_rx(&mut self) {
         let mut junk = [0u8; 32];
         for _ in 0..8 {
-            match self.uart.read_buffered(&mut junk) {
-                Ok(0) => return,
-                Ok(_) | Err(_) => {}
+            if let Ok(0) = self.uart.read_buffered(&mut junk) {
+                return;
             }
         }
     }
