@@ -638,6 +638,27 @@ not to need the marker workaround at all. Left here only so a stray
   is the run command, while `config.rs` uses 4097 and 8193 (one higher). The
   SKI780 doc may differ from the SKI-70 here, so confirm on the drive before
   any write test. Reads of 0x3000 and 0x8000 returned exception 03.
+
+  **Confirmed on the drive 2026-12-05 (motor run, 10 Hz, 5 s):** the
+  document addresses are right with no +1 shift (run 0x2000: 1 = forward,
+  6 = decel stop; frequency 0x1000 = % of max * 100; monitor 0x7000 x5; limits
+  P0-12 upper / P0-14 lower at 0xF00C). Drive accel/decel read 200 (about
+  20 s to 50 Hz), not the 5.5 s `VFD_ACCEL_MS` assumes.
+
+  **Open problem: the drive stops answering under steady polling.** Through
+  the ESP's own RS485 (SP3485, UART0, GPIO44 TX / GPIO43 RX), verified with
+  the `rs485-bridge` bin and `tools/vfd_probe.py`, the drive answers fine
+  after a power cycle. A raw blocking poller at 1 request/s got 110 good
+  replies, then nothing from t=188 s on, for the 150 s I kept polling. A
+  5 request/s poller got nothing for 112 s. A PC loop at 1 request every 2 s
+  was still answering after 240 requests (about 9 minutes). So it depends on
+  the polling rate, not a fixed count or uptime. Whether the drive recovers by
+  itself after quiet time is NOT established (it came back after about 2
+  minutes of silence, but the drive had been power-cycled around then). The
+  main firmware polls every 500 ms (`poll_vfd`), which is likely too fast.
+  Throttling the poll and re-testing recovery is the next step. Diagnostic
+  bins: `rs485-bridge` (transparent USB<->RS485), `modbus-poll` (raw,
+  read-only).
 - Modbus RTU driver (`src/modbus.rs`), speed-loop PID (`src/pid.rs`),
   persistent starts/runtime counters (`src/storage.rs`), and the real
   state machine transition logic (`src/state_machine.rs`) are implemented

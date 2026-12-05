@@ -12,6 +12,14 @@ path = "src/main.rs"
 name = "vfd-run-test"
 path = "src/bin/vfd_run_test.rs"
 
+[[bin]]
+name = "rs485-bridge"
+path = "src/bin/rs485_bridge.rs"
+
+[[bin]]
+name = "modbus-poll"
+path = "src/bin/modbus_poll.rs"
+
 [dependencies]
 # HAL for the target chip. "unstable" is required for peripheral APIs (ADC,
 # UART, RMT) this project needs that haven't been through the 1.0 stability

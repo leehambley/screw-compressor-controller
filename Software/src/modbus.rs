@@ -4,7 +4,7 @@
 //! timing per CLAUDE.md's "VFD Modbus" section — empirically discovered,
 //! not in the manual.
 
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer};
 use esp_hal::Async;
 use esp_hal::uart::Uart;
 
@@ -27,9 +27,12 @@ pub enum ModbusError {
 
 const MAX_FRAME_LEN: usize = 5 + 2 * config::MODBUS_MAX_REGS_PER_READ as usize;
 
+const MIN_FRAME_GAP: Duration = Duration::from_millis(20);
+
 pub struct SkiVfd<'d> {
     uart: Uart<'d, Async>,
     byte_time: Duration,
+    last_activity: Instant,
 }
 
 impl<'d> SkiVfd<'d> {
@@ -39,6 +42,7 @@ impl<'d> SkiVfd<'d> {
         Self {
             uart,
             byte_time: Duration::from_micros(byte_us),
+            last_activity: Instant::now(),
         }
     }
 
@@ -130,15 +134,35 @@ impl<'d> SkiVfd<'d> {
     }
 
     /// Write `request` (already CRC'd), then read exactly `response.len()`
-    /// bytes into it, verifying the trailing CRC16.
+    /// bytes into it, verifying the trailing CRC16. Keeps a quiet gap after
+    /// the previous frame: the SKI-70 ignores a request that follows its own
+    /// reply by only a millisecond or so (RTU wants 3.5 character times).
     async fn transact(&mut self, request: &[u8], response: &mut [u8]) -> Result<(), ModbusError> {
+        let since = Instant::now() - self.last_activity;
+        if since < MIN_FRAME_GAP {
+            Timer::after(MIN_FRAME_GAP - since).await;
+        }
+        let result = self.transact_inner(request, response).await;
+        self.last_activity = Instant::now();
+        result
+    }
+
+    async fn transact_inner(
+        &mut self,
+        request: &[u8],
+        response: &mut [u8],
+    ) -> Result<(), ModbusError> {
         self.discard_rx();
-        embedded_io_async::Write::write_all(&mut self.uart, request)
-            .await
-            .map_err(|_| ModbusError::Io)?;
-        embedded_io_async::Write::flush(&mut self.uart)
-            .await
-            .map_err(|_| ModbusError::Io)?;
+        // Blocking write + flush, as in the bench bridge that talked to the
+        // drive fine (the async write_all/flush path never got a reply).
+        let mut sent = 0;
+        while sent < request.len() {
+            sent += self
+                .uart
+                .write(&request[sent..])
+                .map_err(|_| ModbusError::Io)?;
+        }
+        self.uart.flush().map_err(|_| ModbusError::Io)?;
         // Auto-direction modules can hand our own transmission (or a glitch
         // byte from the driver switching off) back on RO. The VFD waits at
         // least 3.5 byte-times before answering, so after one byte-time
@@ -146,12 +170,29 @@ impl<'d> SkiVfd<'d> {
         Timer::after(self.byte_time).await;
         self.discard_rx();
 
-        with_timeout(
-            Duration::from_millis(200),
-            read_exact(&mut self.uart, response),
-        )
-        .await
-        .map_err(|_| ModbusError::Timeout)??;
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        let mut filled = 0;
+        while filled < response.len() {
+            if Instant::now() >= deadline {
+                log::warn!(
+                    "modbus: timeout, tx {:02x?}, rx {}/{} bytes {:02x?}",
+                    request,
+                    filled,
+                    response.len(),
+                    &response[..filled]
+                );
+                return Err(ModbusError::Timeout);
+            }
+            // `read_buffered` reports (and clears) a latched framing/overflow
+            // error instead of reading, so an Err just means "try again".
+            match self.uart.read_buffered(&mut response[filled..]) {
+                Ok(n) => filled += n,
+                Err(e) => log::warn!("modbus: rx error {e:?}"),
+            }
+            if filled < response.len() {
+                Timer::after(Duration::from_millis(1)).await;
+            }
+        }
 
         if response.len() < 2 {
             return Err(ModbusError::ShortFrame);
@@ -178,20 +219,6 @@ impl SkiVfd<'_> {
             }
         }
     }
-}
-
-async fn read_exact(uart: &mut Uart<'_, Async>, buf: &mut [u8]) -> Result<(), ModbusError> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        let n = embedded_io_async::Read::read(uart, &mut buf[filled..])
-            .await
-            .map_err(|_| ModbusError::Io)?;
-        if n == 0 {
-            return Err(ModbusError::Io);
-        }
-        filled += n;
-    }
-    Ok(())
 }
 
 fn crc16(data: &[u8]) -> u16 {

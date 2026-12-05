@@ -17,8 +17,8 @@ import time
 import serial
 
 RTS_MODE = None
-MONITOR_REG = 28673  # freq/100, current/100, bus voltage/10
-LIMITS_REG = 61453   # P0-12 min, (unused), P0-14 max, in Hz*200
+MONITOR_REG = 0x7000  # U0-00 run freq/100, U0-01 set freq/100, U0-02 bus V/10, U0-03 out V, U0-04 out I
+LIMITS_REG = 0xF00C   # P0-12 upper, P0-13, P0-14 lower, in 0.01 Hz
 
 FORMATS = {
     "8N1": (serial.EIGHTBITS, serial.PARITY_NONE, serial.STOPBITS_ONE),
@@ -85,18 +85,21 @@ def open_port(port, baud, fmt):
 def probe(args):
     with open_port(args.port, args.baud, args.format) as ser:
         print(f"{args.port} {args.baud} {args.format} addr {args.addr}")
-        r = read_regs(ser, args.addr, MONITOR_REG, 3, args.raw)
+        if args.settle:  # opening some USB-serial ports resets the board (boot log on the line)
+            time.sleep(args.settle)
+            ser.reset_input_buffer()
+        r = read_regs(ser, args.addr, MONITOR_REG, 5, args.raw)
         if isinstance(r, str):
-            print(f"  monitor ({MONITOR_REG}): FAIL - {r}")
+            print(f"  monitor (0x{MONITOR_REG:04X}): FAIL - {r}")
         else:
-            print(f"  monitor ({MONITOR_REG}): {r[0] / 100:.2f} Hz, "
-                  f"{r[1] / 100:.2f} A, {r[2] / 10:.1f} V bus")
+            print(f"  monitor (0x{MONITOR_REG:04X}): running {r[0] / 100:.2f} Hz, set {r[1] / 100:.2f} Hz, "
+                  f"bus {r[2] / 10:.1f} V, out {r[3]} V, I raw {r[4]}")
         r = read_regs(ser, args.addr, LIMITS_REG, 3, args.raw)
         if isinstance(r, str):
-            print(f"  limits  ({LIMITS_REG}): FAIL - {r}")
+            print(f"  limits  (0x{LIMITS_REG:04X}): FAIL - {r}")
         else:
-            print(f"  limits  ({LIMITS_REG}): min {r[0] / 200:.1f} Hz, "
-                  f"max {r[2] / 200:.1f} Hz")
+            print(f"  limits  (0x{LIMITS_REG:04X}): upper {r[0] / 100:.2f} Hz, "
+                  f"lower {r[2] / 100:.2f} Hz")
 
 
 def scan(args):
@@ -115,6 +118,27 @@ def scan(args):
         print("  no valid response on any combination")
 
 
+def sniff(args):
+    """Passive listener: print every frame seen on the bus (never transmits)."""
+    gap = 4 * 11 / args.baud  # a bit over 3.5 character times
+    t0 = time.time()
+    print(f"Listening {args.sniff:.0f}s on {args.port} {args.baud} {args.format} (passive)")
+    with open_port(args.port, args.baud, args.format) as ser:
+        ser.timeout = 0.002
+        buf, last = b"", None
+        while time.time() - t0 < args.sniff:
+            chunk = ser.read(64)
+            now = time.time()
+            if chunk:
+                buf += chunk
+                last = now
+            elif buf and last is not None and now - last > gap:
+                ok = len(buf) >= 4 and struct.unpack("<H", buf[-2:])[0] == crc16(buf[:-2])
+                print(f"  t={now - t0:6.2f}s  {len(buf):2d} bytes  crc {'ok ' if ok else 'BAD'}  {buf.hex(' ')}")
+                buf, last = b"", None
+    print("done")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -124,13 +148,20 @@ def main():
     p.add_argument("--addr", type=int, default=1)
     p.add_argument("--scan", action="store_true")
     p.add_argument("--raw", action="store_true", help="print raw tx/rx bytes")
+    p.add_argument("--settle", type=float, default=0.0, metavar="SECONDS",
+                   help="wait after opening the port, e.g. 2 when going through an ESP32 bridge")
+    p.add_argument("--sniff", type=float, metavar="SECONDS",
+                   help="listen only, print every frame on the bus (adapter in parallel with another master)")
     p.add_argument("--rts", choices=("high", "low"),
                    help="drive RTS as the transmit-enable line (for adapters without auto-direction)")
     args = p.parse_args()
     global RTS_MODE
     RTS_MODE = args.rts
     try:
-        scan(args) if args.scan else probe(args)
+        if args.sniff:
+            sniff(args)
+        else:
+            scan(args) if args.scan else probe(args)
     except serial.SerialException as e:
         sys.exit(f"serial error: {e}")
 

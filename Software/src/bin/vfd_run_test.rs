@@ -65,14 +65,14 @@ async fn main(_spawner: Spawner) {
     };
     log::info!("vfd-run-test: VFD reports min={min_hz}Hz max={max_hz}Hz");
 
-    if !(min_hz > 0.0 && max_hz >= min_hz) {
+    if !(max_hz > 0.0 && max_hz >= min_hz) {
         log::error!(
             "vfd-run-test: implausible limits (min={min_hz}Hz max={max_hz}Hz) — aborting, not issuing run command"
         );
         halt_forever().await;
     }
 
-    let target_hz = min_hz;
+    let target_hz = min_hz.max(10.0);
     log::info!("vfd-run-test: setting frequency setpoint to {target_hz}Hz");
     if let Err(e) = vfd.set_frequency_hz(target_hz).await {
         log::error!(

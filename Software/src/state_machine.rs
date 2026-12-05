@@ -424,13 +424,14 @@ impl<'d> Controller<'d> {
             Ok((hz, amps, _bus_v)) => {
                 self.motor_hz = Some(hz);
                 self.motor_amps = Some(amps);
-                self.vfd_comms_ok = true;
-            }
+                self.vfd_comms_ok = true;            }
             Err(e) => {
                 // Only a start or a running motor faults on this (see
                 // `tick_*`); idle it's a status warning, logged once.
-                if self.vfd_comms_ok {
-                    log::warn!("vfd: monitor read failed: {e:?}");
+                static FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                let n = FAILS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if self.vfd_comms_ok || n % 20 == 0 {
+                    log::warn!("vfd: monitor read failed ({n} in a row): {e:?}");
                 }
                 self.motor_hz = None;
                 self.motor_amps = None;
