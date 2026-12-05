@@ -167,13 +167,15 @@ pub const PRESSURE_CAL_V_PER_BAR: f32 = 1.6 / 17.0;
 //         while compressing. Power loss leaves it SHUT (no blow-down).
 // false = normally-open valve: GPIO20 high CLOSES it. Unpowered = open =
 //         unloaded, the fail-safe arrangement the old notes assumed.
-// Confirmed 2026-10-29 by the operator: normally-OPEN, and it must be
-// CLOSED (energised) most of the time to hold air: at rest and while
-// compressing. Open only during the start ramp (first VFD_ACCEL_MS of
-// Unloading, so the motor spins up unloaded), while stopping, in Fault,
-// and on power loss. The coil (24V DC, ~40Ω, ~14W) is therefore on almost
-// permanently — hence the PWM hold in valve.rs.
-pub const UNLOAD_VALVE_ENERGISE_TO_OPEN: bool = false;
+// 2026-12-05, observed on the machine: the valve is normally-CLOSED. With
+// this set to false it stood open in Idle (coil "on" held it open, the tank
+// never built pressure) and the HMI's bUnload press closed it and release
+// opened it. So energise-to-open: unpowered at rest and while compressing,
+// energised (open) only during the start ramp (first VFD_ACCEL_MS of
+// Unloading, so the motor spins up unloaded), while stopping, and in Fault.
+// Power loss leaves it shut. (The 2026-10-29 note said normally-open; that
+// did not match the valve fitted.)
+pub const UNLOAD_VALVE_ENERGISE_TO_OPEN: bool = true;
 // Waste condensate drain — NOT a load/unload air valve. Manual/timed
 // trigger only (see DRAIN_PULSE_MS below), not part of automatic capacity
 // control. Piggyback PCA9685 channel 1.

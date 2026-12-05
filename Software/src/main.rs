@@ -390,7 +390,7 @@ async fn main(spawner: Spawner) {
                     }
                     (None, Some(bar)) => {
                         state_machine::confirmed(&mut sensor_fault_ticks, false);
-                        log::info!("pressure: {bar:.2} bar, temp: {temp_c:?}, coil {}, {:?}, motor {:?}Hz {:?}A", if controller.assist_open() { "off" } else { "on" }, controller.state, controller.motor_hz(), controller.motor_amps());
+                        log::info!("pressure: {bar:.2} bar, temp: {temp_c:?}, coil {}, {:?}, motor {:?}Hz {:?}A, safe {:?} temp_ok {:?}", if controller.assist_open() { "off" } else { "on" }, controller.state, controller.motor_hz(), controller.motor_amps(), r.interlock_ok, r.hw_temp_ok);
                         controller.tick(bar, temp_c, dt_s).await;
                     }
                     (None, None) => unreachable!("no pressure is always a sensor fault"),
