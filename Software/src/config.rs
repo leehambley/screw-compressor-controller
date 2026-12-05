@@ -56,6 +56,13 @@ pub const VFD_FREQ_IDLE_HZ: f32 = 35.0;
 pub const VFD_ACCEL_MS: u64 = 5500;
 pub const UNLOAD_STOP_MS: u64 = 2000;
 pub const VFD_DECEL_MS: u64 = 5500;
+// The SKI-70 stops answering under steady fast polling: bench runs at 1
+// request/s died after ~110 replies, 5/s never answered, 1 per 2 s ran 9+
+// minutes clean. Keep any two requests at least this far apart, write the
+// frequency less often than that, and don't repeat the stop command faster.
+pub const VFD_MIN_REQUEST_GAP_MS: u64 = 2000;
+pub const VFD_FREQ_WRITE_MS: u64 = 4000;
+pub const VFD_STOP_RETRY_MS: u64 = 4000;
 pub const P_BUILD_TIMEOUT_MS: u64 = 30_000;
 pub const IDLE_TIMEOUT_MS: u64 = 300_000;
 pub const ADC_SAMPLE_MS: u64 = 500;

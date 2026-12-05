@@ -46,6 +46,11 @@ impl<'d> SkiVfd<'d> {
         }
     }
 
+    /// Time since the last request/reply exchange with the drive finished.
+    pub fn idle_for(&self) -> Duration {
+        Instant::now() - self.last_activity
+    }
+
     pub async fn set_run(&mut self, run: bool) -> Result<(), ModbusError> {
         let value = if run { 1 } else { 5 };
         self.write_single_register(config::MODBUS_CONTROL_WORD_REG, value)
@@ -170,7 +175,7 @@ impl<'d> SkiVfd<'d> {
         Timer::after(self.byte_time).await;
         self.discard_rx();
 
-        let deadline = Instant::now() + Duration::from_millis(1000);
+        let deadline = Instant::now() + Duration::from_millis(300);
         let mut filled = 0;
         while filled < response.len() {
             if Instant::now() >= deadline {

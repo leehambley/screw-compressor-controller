@@ -141,6 +141,9 @@ pub struct Controller<'d> {
     /// telemetry only. A transient failure doesn't fault the controller by
     /// itself; see `tick_running`/`tick_idle` for what actually does.
     vfd_comms_ok: bool,
+    /// Request budget toward the VFD, see `config::VFD_MIN_REQUEST_GAP_MS`.
+    last_freq_write: Option<Instant>,
+    stop_cmd_at: Option<Instant>,
     pid: Pid,
     starts: StartLimiter,
     store: CounterStore,
@@ -226,6 +229,8 @@ impl<'d> Controller<'d> {
             setpoint_changed_at: None,
             setpoint_hz: vfd_min_hz,
             vfd_comms_ok,
+            last_freq_write: None,
+            stop_cmd_at: None,
             pid: Pid::new(
                 config::PID_KP,
                 config::PID_KI,
@@ -420,34 +425,66 @@ impl<'d> Controller<'d> {
     /// Doesn't fault on failure by itself — `tick_*` does that wherever a
     /// failed write actually matters.
     pub async fn poll_vfd(&mut self) {
+        // The drive stops answering if polled too fast: keep a gap since its
+        // last request, and leave the slot to a frequency write that is due.
+        if self.vfd.idle_for() < Duration::from_millis(config::VFD_MIN_REQUEST_GAP_MS)
+            || self.freq_write_due(Instant::now())
+        {
+            return;
+        }
+        // Until the limits are known, ask for them instead of the monitor
+        // (one request per poll, never two back to back).
+        if !self.limits_from_vfd {
+            if let Ok((min, max)) = self.vfd.read_freq_limits().await {
+                self.vfd_min_hz = min.max(config::VFD_FREQ_MIN_HZ);
+                self.vfd_max_hz = max.min(config::VFD_FREQ_MAX_HZ);
+                self.pid.set_output_limits(self.vfd_min_hz, self.vfd_max_hz);
+                self.limits_from_vfd = true;
+                log::info!("vfd: limits {}..{} Hz", self.vfd_min_hz, self.vfd_max_hz);
+            }
+            return;
+        }
         match self.vfd.read_monitor().await {
             Ok((hz, amps, _bus_v)) => {
                 self.motor_hz = Some(hz);
                 self.motor_amps = Some(amps);
-                self.vfd_comms_ok = true;            }
+                self.vfd_comms_ok = true;
+            }
             Err(e) => {
                 // Only a start or a running motor faults on this (see
                 // `tick_*`); idle it's a status warning, logged once.
-                static FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                let n = FAILS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                if self.vfd_comms_ok || n % 20 == 0 {
-                    log::warn!("vfd: monitor read failed ({n} in a row): {e:?}");
+                if self.vfd_comms_ok {
+                    log::warn!("vfd: monitor read failed: {e:?}");
                 }
                 self.motor_hz = None;
                 self.motor_amps = None;
                 self.vfd_comms_ok = false;
-                return;
             }
         }
-        if !self.limits_from_vfd
-            && let Ok((min, max)) = self.vfd.read_freq_limits().await
+    }
+
+    /// A frequency write is due (Running / UnloadIdle, `VFD_FREQ_WRITE_MS`
+    /// since the last one).
+    fn freq_write_due(&self, now: Instant) -> bool {
+        matches!(self.state, State::Running | State::UnloadIdle)
+            && self.last_freq_write.is_none_or(|t| {
+                now.duration_since(t).as_millis() >= config::VFD_FREQ_WRITE_MS
+            })
+    }
+
+    /// Writes the speed setpoint at the throttled rate; between writes it does
+    /// nothing and leaves `vfd_comms_ok` as it was. Returns false only when a
+    /// write was attempted and failed.
+    async fn write_freq(&mut self, hz: f32, now: Instant) -> bool {
+        self.setpoint_hz = hz;
+        if !self.freq_write_due(now)
+            || self.vfd.idle_for() < Duration::from_millis(config::VFD_MIN_REQUEST_GAP_MS)
         {
-            self.vfd_min_hz = min.max(config::VFD_FREQ_MIN_HZ);
-            self.vfd_max_hz = max.min(config::VFD_FREQ_MAX_HZ);
-            self.pid.set_output_limits(self.vfd_min_hz, self.vfd_max_hz);
-            self.limits_from_vfd = true;
-            log::info!("vfd: limits {}..{} Hz", self.vfd_min_hz, self.vfd_max_hz);
+            return true;
         }
+        self.last_freq_write = Some(now);
+        self.vfd_comms_ok = self.vfd.set_frequency_hz(hz).await.is_ok();
+        self.vfd_comms_ok
     }
 
     /// HMI hook: clear a fault. For `StartRateLimitExceeded` this also
@@ -567,6 +604,7 @@ impl<'d> Controller<'d> {
         }
         // Open-loop fill at max speed — see tick_unloading.
         self.vfd_comms_ok = self.vfd.set_frequency_hz(self.vfd_max_hz).await.is_ok();
+        self.last_freq_write = Some(now);
         self.setpoint_hz = self.vfd_max_hz;
         self.enter_state(State::Unloading, now);
     }
@@ -608,9 +646,7 @@ impl<'d> Controller<'d> {
         } else {
             SpeedClamp::None
         };
-        self.vfd_comms_ok = self.vfd.set_frequency_hz(hz).await.is_ok();
-        self.setpoint_hz = hz;
-        if !self.vfd_comms_ok {
+        if !self.write_freq(hz, now).await {
             self.enter_fault(FaultReason::ModbusCommsLost, now).await;
             return;
         }
@@ -628,8 +664,7 @@ impl<'d> Controller<'d> {
             self.enter_state(State::Stopping, now);
             return;
         }
-        self.vfd_comms_ok = self.vfd.set_frequency_hz(self.vfd_min_hz).await.is_ok();
-        self.setpoint_hz = self.vfd_min_hz;
+        self.write_freq(self.vfd_min_hz, now).await;
 
         if pressure_bar < self.unload_threshold_bar() {
             // Demand resumed — pressure is dropping again.
@@ -647,7 +682,14 @@ impl<'d> Controller<'d> {
         // intake as the motor decelerates; Idle closes it again once the
         // motor has stopped.
         self.assist_closed = false;
-        let _ = self.vfd.set_run(false).await;
+        // One stop command, repeated only as a retry (it used to go out on
+        // every tick, which is too much traffic for the drive).
+        if self.stop_cmd_at.is_none_or(|t| {
+            now.duration_since(t).as_millis() >= config::VFD_STOP_RETRY_MS
+        }) {
+            self.stop_cmd_at = Some(now);
+            let _ = self.vfd.set_run(false).await;
+        }
         if now.duration_since(self.state_entered_at).as_millis()
             < config::VFD_DECEL_MS + config::UNLOAD_STOP_MS
         {
@@ -657,6 +699,7 @@ impl<'d> Controller<'d> {
             self.counters.total_runtime_s += now.duration_since(started).as_secs();
         }
         self.persist(now);
+        self.stop_cmd_at = None;
         self.enter_state(State::Idle, now);
     }
 

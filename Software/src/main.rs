@@ -18,6 +18,12 @@ mod valve;
 
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use esp_hal::interrupt::software::SoftwareInterruptControl;
+use esp_hal::peripherals::{DMA_CH0, LCD_CAM};
+use esp_hal::system::Stack;
+use esp_rtos::embassy::Executor;
 use embassy_time::{Duration, Instant, Ticker, Timer};
 use esp_backtrace as _;
 use esp_hal::gpio::{Level, Output, OutputConfig};
@@ -93,6 +99,27 @@ async fn read_piggyback(pressure_adc: &mut Ads1115, ntc_adc: &mut Ads1115) -> Re
     }
 }
 
+
+/// Core 1 runs the display and the UI; core 0 runs everything else.
+static APP_STACK: StaticCell<Stack<{ 48 * 1024 }>> = StaticCell::new();
+static APP_EXECUTOR: StaticCell<Executor> = StaticCell::new();
+static DISPLAY_UP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Starts the panel on this (second) core and runs the UI. Touch stays on
+/// core 0: it shares the async I2C bus, which can't leave the core it was
+/// created on, and reaches the UI through `ui::touch_task`.
+#[embassy_executor::task]
+async fn ui_core(
+    spawner: Spawner,
+    lcd_cam: LCD_CAM<'static>,
+    dma: DMA_CH0<'static>,
+    pins: display::Pins,
+    fb: usize,
+) {
+    let display = unsafe { Display::start(lcd_cam, dma, pins, fb as *mut u8) };
+    DISPLAY_UP.signal(());
+    spawner.spawn(ui::task(display)).unwrap();
+}
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
@@ -171,29 +198,44 @@ async fn main(spawner: Spawner) {
     };
     lcd.init().await;
 
-    let display = unsafe {
-        Display::start(
-            peripherals.LCD_CAM,
-            peripherals.DMA_CH0,
-            display::Pins {
-                pclk: peripherals.GPIO41,
-                de: peripherals.GPIO40,
-                hsync: peripherals.GPIO38,
-                vsync: peripherals.GPIO39,
-                b: (peripherals.GPIO5, peripherals.GPIO45, peripherals.GPIO48, peripherals.GPIO47, peripherals.GPIO21),
-                g: (
-                    peripherals.GPIO14,
-                    peripherals.GPIO13,
-                    peripherals.GPIO12,
-                    peripherals.GPIO11,
-                    peripherals.GPIO10,
-                    peripherals.GPIO9,
-                ),
-                r: (peripherals.GPIO46, peripherals.GPIO3, peripherals.GPIO8, peripherals.GPIO18, peripherals.GPIO17),
-            },
-            psram,
-        )
+    // The display's refill and vsync interrupts bind to the core that starts
+    // it, so it starts on core 1 together with the UI. That keeps the refill
+    // away from everything core 0 does with interrupts masked (log lines,
+    // flash writes) and away from the control loop's CPU time.
+    let fb = psram as usize;
+    let lcd_cam = peripherals.LCD_CAM;
+    let dma = peripherals.DMA_CH0;
+    let pins = display::Pins {
+        pclk: peripherals.GPIO41,
+        de: peripherals.GPIO40,
+        hsync: peripherals.GPIO38,
+        vsync: peripherals.GPIO39,
+        b: (peripherals.GPIO5, peripherals.GPIO45, peripherals.GPIO48, peripherals.GPIO47, peripherals.GPIO21),
+        g: (
+            peripherals.GPIO14,
+            peripherals.GPIO13,
+            peripherals.GPIO12,
+            peripherals.GPIO11,
+            peripherals.GPIO10,
+            peripherals.GPIO9,
+        ),
+        r: (peripherals.GPIO46, peripherals.GPIO3, peripherals.GPIO8, peripherals.GPIO18, peripherals.GPIO17),
     };
+    let sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
+    let app_stack = APP_STACK.init(Stack::new());
+    esp_rtos::start_second_core(
+        peripherals.CPU_CTRL,
+        sw_int.software_interrupt0,
+        sw_int.software_interrupt1,
+        app_stack,
+        move || {
+            let executor = APP_EXECUTOR.init(Executor::new());
+            executor.run(|spawner| {
+                spawner.spawn(ui_core(spawner, lcd_cam, dma, pins, fb)).unwrap();
+            });
+        },
+    );
+    DISPLAY_UP.wait().await;
     if let Some(x) = exio.as_mut() {
         x.backlight_pct(config::BACKLIGHT_PCT).await;
     }
@@ -223,7 +265,7 @@ async fn main(spawner: Spawner) {
             Gt911::new(dev()).await
         }
     };
-    spawner.spawn(ui::task(display, touch)).unwrap();
+    spawner.spawn(ui::touch_task(touch)).unwrap();
     // From here the alarm task is the expander's only user.
     if let Some(x) = exio {
         spawner.spawn(alarm::task(x)).unwrap();

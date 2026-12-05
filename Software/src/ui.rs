@@ -309,8 +309,36 @@ impl slint::platform::Platform for Platform {
 
 const FRAME_MS: u64 = 20;
 
+/// Touch points from `touch_task` (core 0, which owns the async I2C bus) to
+/// the UI (core 1). `None` is "finger lifted". A channel, not a signal, so a
+/// quick tap's press and release aren't merged into one sample.
+static TOUCH: Channel<CriticalSectionRawMutex, Option<(u16, u16)>, 16> = Channel::new();
+
+/// Polls the touch controller and forwards what it reports to the UI.
 #[embassy_executor::task]
-pub async fn task(mut display: Display, mut touch: Gt911) {
+pub async fn touch_task(mut touch: Gt911) {
+    let mut touch_errors: u32 = 0;
+    loop {
+        match touch.read().await {
+            Ok(frame) => {
+                touch_errors = 0;
+                if let Some(point) = frame {
+                    let _ = TOUCH.try_send(point);
+                }
+            }
+            Err(()) => {
+                touch_errors += 1;
+                if touch_errors == 50 {
+                    log::warn!("gt911: touch reads failing");
+                }
+            }
+        }
+        Timer::after_millis(FRAME_MS).await;
+    }
+}
+
+#[embassy_executor::task]
+pub async fn task(mut display: Display) {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
     window.set_size(slint::PhysicalSize::new(display::WIDTH as u32, display::HEIGHT as u32));
     slint::platform::set_platform(Box::new(Platform { window: window.clone() }))
@@ -325,25 +353,13 @@ pub async fn task(mut display: Display, mut touch: Gt911) {
     ui.show().expect("slint show");
 
     let mut touching: Option<LogicalPosition> = None;
-    let mut touch_errors: u32 = 0;
     loop {
         if let Some(s) = STATE.try_take() {
             apply(&ui, &s);
         }
 
-        match touch.read().await {
-            Ok(frame) => {
-                touch_errors = 0;
-                if let Some(point) = frame {
-                    pointer(&window, &mut touching, point);
-                }
-            }
-            Err(()) => {
-                touch_errors += 1;
-                if touch_errors == 50 {
-                    log::warn!("gt911: touch reads failing");
-                }
-            }
+        while let Ok(point) = TOUCH.try_receive() {
+            pointer(&window, &mut touching, point);
         }
 
         slint::platform::update_timers_and_animations();
