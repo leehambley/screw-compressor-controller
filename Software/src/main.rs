@@ -15,9 +15,16 @@ mod state_machine;
 mod storage;
 mod ui;
 mod valve;
+mod vfd;
 
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use esp_hal::interrupt::software::SoftwareInterruptControl;
+use esp_hal::peripherals::{DMA_CH0, LCD_CAM};
+use esp_hal::system::Stack;
+use esp_rtos::embassy::Executor;
 use embassy_time::{Duration, Instant, Ticker, Timer};
 use esp_backtrace as _;
 use esp_hal::gpio::{Level, Output, OutputConfig};
@@ -61,6 +68,7 @@ mod adc {
 /// One round of piggyback readings.
 struct Readings {
     pressure_v: Option<f32>,
+    pressure2_v: Option<f32>,
     rotor_ratio: Option<f32>,
     rotor2_ratio: Option<f32>,
     motor_ratio: Option<f32>,
@@ -71,6 +79,7 @@ struct Readings {
 async fn read_piggyback(pressure_adc: &mut Ads1115, ntc_adc: &mut Ads1115) -> Readings {
     let n = adc::SAMPLES;
     let pressure_v = pressure_adc.read_mean_v(adc::PRESSURE_1, n).await.ok();
+    let pressure2_v = pressure_adc.read_mean_v(adc::PRESSURE_2, n).await.ok();
     let supply = pressure_adc.read_mean_v(adc::SUPPLY_HALF, n).await.ok().map(|v| v * 2.0);
     let safe = pressure_adc.read_mean_v(adc::SAFE_HALF, 1).await.ok().map(|v| v * 2.0);
     let ratio = |v: Option<f32>| match (v, supply) {
@@ -85,6 +94,7 @@ async fn read_piggyback(pressure_adc: &mut Ads1115, ntc_adc: &mut Ads1115) -> Re
     let high = |v: Option<f32>| v.map(|v| v > 1.65);
     Readings {
         pressure_v,
+        pressure2_v,
         rotor_ratio,
         rotor2_ratio,
         motor_ratio,
@@ -93,6 +103,27 @@ async fn read_piggyback(pressure_adc: &mut Ads1115, ntc_adc: &mut Ads1115) -> Re
     }
 }
 
+
+/// Core 1 runs the display and the UI; core 0 runs everything else.
+static APP_STACK: StaticCell<Stack<{ 48 * 1024 }>> = StaticCell::new();
+static APP_EXECUTOR: StaticCell<Executor> = StaticCell::new();
+static DISPLAY_UP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Starts the panel on this (second) core and runs the UI. Touch stays on
+/// core 0: it shares the async I2C bus, which can't leave the core it was
+/// created on, and reaches the UI through `ui::touch_task`.
+#[embassy_executor::task]
+async fn ui_core(
+    spawner: Spawner,
+    lcd_cam: LCD_CAM<'static>,
+    dma: DMA_CH0<'static>,
+    pins: display::Pins,
+    fb: usize,
+) {
+    let display = unsafe { Display::start(lcd_cam, dma, pins, fb as *mut u8) };
+    DISPLAY_UP.signal(());
+    spawner.spawn(ui::task(display)).unwrap();
+}
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
@@ -171,29 +202,44 @@ async fn main(spawner: Spawner) {
     };
     lcd.init().await;
 
-    let display = unsafe {
-        Display::start(
-            peripherals.LCD_CAM,
-            peripherals.DMA_CH0,
-            display::Pins {
-                pclk: peripherals.GPIO41,
-                de: peripherals.GPIO40,
-                hsync: peripherals.GPIO38,
-                vsync: peripherals.GPIO39,
-                b: (peripherals.GPIO5, peripherals.GPIO45, peripherals.GPIO48, peripherals.GPIO47, peripherals.GPIO21),
-                g: (
-                    peripherals.GPIO14,
-                    peripherals.GPIO13,
-                    peripherals.GPIO12,
-                    peripherals.GPIO11,
-                    peripherals.GPIO10,
-                    peripherals.GPIO9,
-                ),
-                r: (peripherals.GPIO46, peripherals.GPIO3, peripherals.GPIO8, peripherals.GPIO18, peripherals.GPIO17),
-            },
-            psram,
-        )
+    // The display's refill and vsync interrupts bind to the core that starts
+    // it, so it starts on core 1 together with the UI. That keeps the refill
+    // away from everything core 0 does with interrupts masked (log lines,
+    // flash writes) and away from the control loop's CPU time.
+    let fb = psram as usize;
+    let lcd_cam = peripherals.LCD_CAM;
+    let dma = peripherals.DMA_CH0;
+    let pins = display::Pins {
+        pclk: peripherals.GPIO41,
+        de: peripherals.GPIO40,
+        hsync: peripherals.GPIO38,
+        vsync: peripherals.GPIO39,
+        b: (peripherals.GPIO5, peripherals.GPIO45, peripherals.GPIO48, peripherals.GPIO47, peripherals.GPIO21),
+        g: (
+            peripherals.GPIO14,
+            peripherals.GPIO13,
+            peripherals.GPIO12,
+            peripherals.GPIO11,
+            peripherals.GPIO10,
+            peripherals.GPIO9,
+        ),
+        r: (peripherals.GPIO46, peripherals.GPIO3, peripherals.GPIO8, peripherals.GPIO18, peripherals.GPIO17),
     };
+    let sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
+    let app_stack = APP_STACK.init(Stack::new());
+    esp_rtos::start_second_core(
+        peripherals.CPU_CTRL,
+        sw_int.software_interrupt0,
+        sw_int.software_interrupt1,
+        app_stack,
+        move || {
+            let executor = APP_EXECUTOR.init(Executor::new());
+            executor.run(|spawner| {
+                spawner.spawn(ui_core(spawner, lcd_cam, dma, pins, fb)).unwrap();
+            });
+        },
+    );
+    DISPLAY_UP.wait().await;
     if let Some(x) = exio.as_mut() {
         x.backlight_pct(config::BACKLIGHT_PCT).await;
     }
@@ -223,7 +269,7 @@ async fn main(spawner: Spawner) {
             Gt911::new(dev()).await
         }
     };
-    spawner.spawn(ui::task(display, touch)).unwrap();
+    spawner.spawn(ui::touch_task(touch)).unwrap();
     // From here the alarm task is the expander's only user.
     if let Some(x) = exio {
         spawner.spawn(alarm::task(x)).unwrap();
@@ -257,9 +303,12 @@ async fn main(spawner: Spawner) {
     .with_rx(peripherals.GPIO43)
     .into_async();
 
-    let vfd = SkiVfd::new(modbus_uart);
+    // From here the drive is reachable only through `vfd::task`: nothing else
+    // holds the UART or the driver, so there is one schedule and no way for
+    // two tasks to talk over each other.
+    spawner.spawn(vfd::task(SkiVfd::new(modbus_uart))).unwrap();
     let store = CounterStore::new(peripherals.FLASH);
-    let mut controller = Controller::new(vfd, store, solenoid_unload, solenoid_drain).await;
+    let mut controller = Controller::new(store, solenoid_unload, solenoid_drain);
 
     log::info!(
         "counters at boot: {} starts, {}s runtime, setpoint {:.1} bar",
@@ -285,7 +334,14 @@ async fn main(spawner: Spawner) {
             Either::First(()) => {
                 let r = read_piggyback(&mut pressure_adc, &mut ntc_adc).await;
                 if let Some(v) = r.pressure_v {
-                    log::info!("adc: pressure {v:.3}V {:.2}mA", sensors::loop_current_ma(v));
+                    log::info!("adc: P1 {v:.3}V {:.2}mA", sensors::loop_current_ma(v));
+                }
+                if let Some(v) = r.pressure2_v {
+                    log::info!(
+                        "adc: P2 {v:.3}V {:.2}mA = {:.2} bar",
+                        sensors::loop_current_ma(v),
+                        sensors::pressure_bar(v)
+                    );
                 }
                 let temp = |ratio: Option<f32>| {
                     ratio.filter(|&q| !sensors::ntc_sensor_fault(q)).map(sensors::ntc_temp_c)
@@ -307,7 +363,7 @@ async fn main(spawner: Spawner) {
                 let dt_s = now.duration_since(last_tick).as_millis() as f32 / 1000.0;
                 last_tick = now;
 
-                controller.poll_vfd().await;
+                controller.poll_vfd();
 
                 // A bad sensor only faults the machine once it's been asked
                 // to run (or is running). Stopped and idle, it's shown as a
@@ -334,7 +390,7 @@ async fn main(spawner: Spawner) {
                     }
                     (None, Some(bar)) => {
                         state_machine::confirmed(&mut sensor_fault_ticks, false);
-                        log::info!("pressure: {bar:.2} bar, temp: {temp_c:?}, coil {}, {:?}, motor {:?}Hz {:?}A", if controller.assist_open() { "off" } else { "on" }, controller.state, controller.motor_hz(), controller.motor_amps());
+                        log::info!("pressure: {bar:.2} bar, temp: {temp_c:?}, coil {}, {:?}, motor {:?}Hz {:?}A, safe {:?} temp_ok {:?}", if controller.assist_open() { "off" } else { "on" }, controller.state, controller.motor_hz(), controller.motor_amps(), r.interlock_ok, r.hw_temp_ok);
                         controller.tick(bar, temp_c, dt_s).await;
                     }
                     (None, None) => unreachable!("no pressure is always a sensor fault"),

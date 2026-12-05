@@ -47,7 +47,7 @@ pub const T_MOTOR_DERATE_FULL_C: f32 = 120.0;
 pub const T_MOTOR_FAULT_C: f32 = 130.0;
 
 // VFD speed limits (Hz) — nominal; actual limits are re-read at startup
-// from VFD registers 61453 (P0-12) / 61455 (P0-14).
+// from VFD registers P0-12 (upper limit) / P0-14 (lower limit).
 pub const VFD_FREQ_MIN_HZ: f32 = 35.0;
 pub const VFD_FREQ_MAX_HZ: f32 = 50.0;
 pub const VFD_FREQ_IDLE_HZ: f32 = 35.0;
@@ -56,7 +56,13 @@ pub const VFD_FREQ_IDLE_HZ: f32 = 35.0;
 pub const VFD_ACCEL_MS: u64 = 5500;
 pub const UNLOAD_STOP_MS: u64 = 2000;
 pub const VFD_DECEL_MS: u64 = 5500;
+// Fill-up of the (500 l) tank from empty: fault when the pressure has not
+// risen by P_BUILD_PROGRESS_BAR for P_BUILD_TIMEOUT_MS, or is still below
+// P_MIN_BUILD_BAR after P_BUILD_MAX_MS. 2026-12-05: a flat 30 s limit to 2 bar
+// faulted a healthy start (about 0.7 bar in 30 s).
 pub const P_BUILD_TIMEOUT_MS: u64 = 30_000;
+pub const P_BUILD_PROGRESS_BAR: f32 = 0.1;
+pub const P_BUILD_MAX_MS: u64 = 15 * 60_000;
 pub const IDLE_TIMEOUT_MS: u64 = 300_000;
 pub const ADC_SAMPLE_MS: u64 = 500;
 pub const BUTTON_DEBOUNCE_MS: u64 = 50;
@@ -167,12 +173,11 @@ pub const PRESSURE_CAL_V_PER_BAR: f32 = 1.6 / 17.0;
 //         while compressing. Power loss leaves it SHUT (no blow-down).
 // false = normally-open valve: GPIO20 high CLOSES it. Unpowered = open =
 //         unloaded, the fail-safe arrangement the old notes assumed.
-// Confirmed 2026-10-29 by the operator: normally-OPEN, and it must be
-// CLOSED (energised) most of the time to hold air: at rest and while
-// compressing. Open only during the start ramp (first VFD_ACCEL_MS of
-// Unloading, so the motor spins up unloaded), while stopping, in Fault,
-// and on power loss. The coil (24V DC, ~40Ω, ~14W) is therefore on almost
-// permanently — hence the PWM hold in valve.rs.
+// Normally-OPEN (operator, 2026-10-29 and again 2026-12-05): energised =
+// shut, and it must be energised at all times except a manual bUnload and
+// about 5 s around start-up. 2026-12-05: it stood open in Idle although
+// "on" because VALVE_HOLD_DUTY_PCT = 50 was too weak to hold it (pull-in
+// clicked it shut, the drop to the hold duty clicked it open again).
 pub const UNLOAD_VALVE_ENERGISE_TO_OPEN: bool = false;
 // Waste condensate drain — NOT a load/unload air valve. Manual/timed
 // trigger only (see DRAIN_PULSE_MS below), not part of automatic capacity
@@ -185,17 +190,41 @@ pub const DRAIN_VALVE_ENERGISE_TO_OPEN: bool = false;
 // Modbus baud must match the SKI-70's Pd-00 (=5, 9600).
 pub const MODBUS_BAUD_RATE: u32 = 9600;
 
-// Modbus (SKI-70, empirically discovered register map)
+// Modbus (SKI-70). Verified on the drive 2026-12-05 over USB-RS485: wire
+// addresses equal the SKI780 protocol doc's hex addresses, with no +1 shift.
 pub const MODBUS_SLAVE_ADDR: u8 = 1;
-pub const MODBUS_CONTROL_WORD_REG: u16 = 8193; // 1 = run, 5 = stop
-pub const MODBUS_FREQ_SETPOINT_REG: u16 = 4097; // Hz * 200
-pub const MODBUS_MONITOR_BASE_REG: u16 = 28673; // freq/100, current/100, bus voltage/10
-// NOTE: corrected 2026-08-30 — these were swapped (P0-12 is MIN, P0-14 is
-// MAX, per the SKI-70 Modbus reference; the previous version of this file
-// had it backwards).
-pub const MODBUS_FREQ_MIN_REG: u16 = 61453; // P0-12
-pub const MODBUS_FREQ_MAX_REG: u16 = 61455; // P0-14
-pub const MODBUS_MAX_REGS_PER_READ: u8 = 5; // hardware limitation of the SKI-70
+pub const MODBUS_CONTROL_WORD_REG: u16 = 0x2000; // 1 = run forward, 5 = free stop, 6 = decel stop
+pub const MODBUS_FREQ_SETPOINT_REG: u16 = 0x1000; // % of max freq * 100, i.e. Hz * 200 at P0-10 = 50 Hz
+// 5 registers from U0-00: running freq/100, set freq/100, bus voltage/10,
+// output voltage, output current (0.01 A assumed; unit not confirmed).
+pub const MODBUS_MONITOR_BASE_REG: u16 = 0x7000;
+// P0-10 (maximum frequency), P0-12 (upper limit), P0-14 (lower limit), in
+// 0.01 Hz, read as one 5-register block (P0-11 and P0-13 are in between).
+pub const MODBUS_FREQ_PARAMS_BASE_REG: u16 = 0xF00A;
+pub const MODBUS_MAX_REGS_PER_READ: u8 = 5; // what we ask for; the SKI780 doc allows 12
+
+// VFD request schedule (spec: docs/modbus-spec.md, section 6). `vfd.rs` is
+// the only code that talks to the drive and the only reader of these. The SKI-70's RS485 went silent for minutes at a
+// time under sustained polling at 1 request/s or faster; 1 request per 2 s
+// ran clean for 9+ minutes, so that is the ceiling for routine traffic.
+// Replies take ~20 ms, so the timeout is generous.
+pub const VFD_RESPONSE_TIMEOUT_MS: u64 = 300;
+// Minimum spacing before a start/stop command or the frequency write that
+// starts a run (rare, and a stop must not wait long).
+pub const VFD_CMD_GAP_MS: u64 = 250;
+// Minimum spacing before routine traffic: monitor, parameter reads and the
+// running-speed updates.
+pub const VFD_POLL_GAP_MS: u64 = 2000;
+pub const VFD_MONITOR_MS: u64 = 2000;
+// Running-speed update interval, and the smallest change worth sending.
+pub const VFD_FREQ_WRITE_MS: u64 = 4000;
+pub const VFD_FREQ_DEADBAND_HZ: f32 = 0.1;
+// A failed exchange is retried this many extra times, VFD_RETRY_BACKOFF_MS
+// apart; after that it keeps trying at VFD_POLL_GAP_MS.
+pub const VFD_RETRIES: u32 = 2;
+pub const VFD_RETRY_BACKOFF_MS: u64 = 500;
+// No good reply for this long = comms lost (a single dropped frame is not).
+pub const VFD_COMMS_LOST_MS: u64 = 8000;
 
 // VFD-side params confirmed set (2026-08-30): P0-02=2 (comms cmd source),
 // P0-03=9 (comms freq source), Pd-00=5 (9600 baud), Pd-01=3 (8N1),
@@ -221,7 +250,10 @@ pub const VALVE_PWM_HZ: u32 = 1_000;
 // 500, not 200: on the bench the start-assist valve sometimes hadn't fully
 // seated after 200ms and then couldn't finish pulling in at hold duty.
 pub const VALVE_PULL_IN_MS: u64 = 500;
-pub const VALVE_HOLD_DUTY_PCT: u8 = 50;
+// 100, not 50: at 50% the machine's valves dropped out half a second after
+// pull-in (2026-12-05). Both coils are therefore on continuously (~14 W
+// each); lower it only after testing against tank pressure.
+pub const VALVE_HOLD_DUTY_PCT: u8 = 100;
 // The coil wrecks the analog readings on the breadboard: PWM switching put
 // the NTC at 100-135°C (for 25°C), and its current through the shared
 // ground pulls pressure 0.3-1.7 bar low. So holding valves are switched
