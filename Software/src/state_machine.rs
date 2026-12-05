@@ -166,6 +166,10 @@ pub struct Controller {
     /// Consecutive ticks over the trip threshold — see FAULT_CONFIRM_TICKS.
     over_temp_ticks: u8,
     over_pressure_ticks: u8,
+    /// Fill progress while Unloading: the best pressure seen, and when it
+    /// last improved by `P_BUILD_PROGRESS_BAR`. See `tick_unloading`.
+    build_best_bar: f32,
+    build_progress_at: Instant,
 }
 
 /// Counts consecutive `true` ticks in `count`, resetting on `false`; true
@@ -233,6 +237,8 @@ impl Controller {
             drain_until: None,
             over_temp_ticks: 0,
             over_pressure_ticks: 0,
+            build_best_bar: 0.0,
+            build_progress_at: now,
         }
     }
 
@@ -547,6 +553,8 @@ impl Controller {
         // the speed first, then the run command.
         vfd::run(self.vfd_max_hz);
         self.setpoint_hz = self.vfd_max_hz;
+        self.build_best_bar = pressure_bar;
+        self.build_progress_at = now;
         self.enter_state(State::Unloading, now);
     }
 
@@ -571,7 +579,23 @@ impl Controller {
             self.enter_state(State::Running, now);
             return;
         }
-        if now.duration_since(self.state_entered_at).as_millis() >= config::P_BUILD_TIMEOUT_MS {
+        // Filling a big tank from empty takes minutes, so don't judge by the
+        // clock alone: fault if the pressure has stopped rising (a leak, a
+        // stuck valve, a dead compressor), or as a last resort if it is
+        // still short of P_MIN_BUILD_BAR after P_BUILD_MAX_MS.
+        if pressure_bar >= self.build_best_bar + config::P_BUILD_PROGRESS_BAR {
+            self.build_best_bar = pressure_bar;
+            self.build_progress_at = now;
+        }
+        let stalled =
+            now.duration_since(self.build_progress_at).as_millis() >= config::P_BUILD_TIMEOUT_MS;
+        let too_long =
+            now.duration_since(self.state_entered_at).as_millis() >= config::P_BUILD_MAX_MS;
+        if stalled || too_long {
+            log::warn!(
+                "no pressure build: {pressure_bar:.2} bar, best {:.2}, stalled {stalled}",
+                self.build_best_bar
+            );
             self.enter_fault(FaultReason::PressureBuildTimeout, now)
                 .await;
         }

@@ -204,7 +204,8 @@ fn apply(ui: &MainWindow, s: &UiState) {
     let mut text = heapless_str::<16>();
     let pressure_fg = match s.pressure_bar {
         Some(bar) => {
-            let _ = write!(text, "{bar:.1}");
+            // Display only: sensor offset can read a hair below zero.
+            let _ = write!(text, "{:.1}", bar.max(0.0));
             if bar >= config::P_MAX_FAULT_BAR {
                 RED
             } else if bar >= s.unload_above_bar {

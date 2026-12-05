@@ -56,7 +56,13 @@ pub const VFD_FREQ_IDLE_HZ: f32 = 35.0;
 pub const VFD_ACCEL_MS: u64 = 5500;
 pub const UNLOAD_STOP_MS: u64 = 2000;
 pub const VFD_DECEL_MS: u64 = 5500;
+// Fill-up of the (500 l) tank from empty: fault when the pressure has not
+// risen by P_BUILD_PROGRESS_BAR for P_BUILD_TIMEOUT_MS, or is still below
+// P_MIN_BUILD_BAR after P_BUILD_MAX_MS. 2026-12-05: a flat 30 s limit to 2 bar
+// faulted a healthy start (about 0.7 bar in 30 s).
 pub const P_BUILD_TIMEOUT_MS: u64 = 30_000;
+pub const P_BUILD_PROGRESS_BAR: f32 = 0.1;
+pub const P_BUILD_MAX_MS: u64 = 15 * 60_000;
 pub const IDLE_TIMEOUT_MS: u64 = 300_000;
 pub const ADC_SAMPLE_MS: u64 = 500;
 pub const BUTTON_DEBOUNCE_MS: u64 = 50;
