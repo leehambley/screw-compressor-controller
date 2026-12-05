@@ -167,15 +167,12 @@ pub const PRESSURE_CAL_V_PER_BAR: f32 = 1.6 / 17.0;
 //         while compressing. Power loss leaves it SHUT (no blow-down).
 // false = normally-open valve: GPIO20 high CLOSES it. Unpowered = open =
 //         unloaded, the fail-safe arrangement the old notes assumed.
-// 2026-12-05, observed on the machine: the valve is normally-CLOSED. With
-// this set to false it stood open in Idle (coil "on" held it open, the tank
-// never built pressure) and the HMI's bUnload press closed it and release
-// opened it. So energise-to-open: unpowered at rest and while compressing,
-// energised (open) only during the start ramp (first VFD_ACCEL_MS of
-// Unloading, so the motor spins up unloaded), while stopping, and in Fault.
-// Power loss leaves it shut. (The 2026-10-29 note said normally-open; that
-// did not match the valve fitted.)
-pub const UNLOAD_VALVE_ENERGISE_TO_OPEN: bool = true;
+// Normally-OPEN (operator, 2026-10-29 and again 2026-12-05): energised =
+// shut, and it must be energised at all times except a manual bUnload and
+// about 5 s around start-up. 2026-12-05: it stood open in Idle although
+// "on" because VALVE_HOLD_DUTY_PCT = 50 was too weak to hold it (pull-in
+// clicked it shut, the drop to the hold duty clicked it open again).
+pub const UNLOAD_VALVE_ENERGISE_TO_OPEN: bool = false;
 // Waste condensate drain — NOT a load/unload air valve. Manual/timed
 // trigger only (see DRAIN_PULSE_MS below), not part of automatic capacity
 // control. Piggyback PCA9685 channel 1.
@@ -247,7 +244,10 @@ pub const VALVE_PWM_HZ: u32 = 1_000;
 // 500, not 200: on the bench the start-assist valve sometimes hadn't fully
 // seated after 200ms and then couldn't finish pulling in at hold duty.
 pub const VALVE_PULL_IN_MS: u64 = 500;
-pub const VALVE_HOLD_DUTY_PCT: u8 = 50;
+// 100, not 50: at 50% the machine's valves dropped out half a second after
+// pull-in (2026-12-05). Both coils are therefore on continuously (~14 W
+// each); lower it only after testing against tank pressure.
+pub const VALVE_HOLD_DUTY_PCT: u8 = 100;
 // The coil wrecks the analog readings on the breadboard: PWM switching put
 // the NTC at 100-135°C (for 25°C), and its current through the shared
 // ground pulls pressure 0.3-1.7 bar low. So holding valves are switched
