@@ -68,6 +68,7 @@ mod adc {
 /// One round of piggyback readings.
 struct Readings {
     pressure_v: Option<f32>,
+    pressure2_v: Option<f32>,
     rotor_ratio: Option<f32>,
     rotor2_ratio: Option<f32>,
     motor_ratio: Option<f32>,
@@ -78,6 +79,7 @@ struct Readings {
 async fn read_piggyback(pressure_adc: &mut Ads1115, ntc_adc: &mut Ads1115) -> Readings {
     let n = adc::SAMPLES;
     let pressure_v = pressure_adc.read_mean_v(adc::PRESSURE_1, n).await.ok();
+    let pressure2_v = pressure_adc.read_mean_v(adc::PRESSURE_2, n).await.ok();
     let supply = pressure_adc.read_mean_v(adc::SUPPLY_HALF, n).await.ok().map(|v| v * 2.0);
     let safe = pressure_adc.read_mean_v(adc::SAFE_HALF, 1).await.ok().map(|v| v * 2.0);
     let ratio = |v: Option<f32>| match (v, supply) {
@@ -92,6 +94,7 @@ async fn read_piggyback(pressure_adc: &mut Ads1115, ntc_adc: &mut Ads1115) -> Re
     let high = |v: Option<f32>| v.map(|v| v > 1.65);
     Readings {
         pressure_v,
+        pressure2_v,
         rotor_ratio,
         rotor2_ratio,
         motor_ratio,
@@ -331,7 +334,14 @@ async fn main(spawner: Spawner) {
             Either::First(()) => {
                 let r = read_piggyback(&mut pressure_adc, &mut ntc_adc).await;
                 if let Some(v) = r.pressure_v {
-                    log::info!("adc: pressure {v:.3}V {:.2}mA", sensors::loop_current_ma(v));
+                    log::info!("adc: P1 {v:.3}V {:.2}mA", sensors::loop_current_ma(v));
+                }
+                if let Some(v) = r.pressure2_v {
+                    log::info!(
+                        "adc: P2 {v:.3}V {:.2}mA = {:.2} bar",
+                        sensors::loop_current_ma(v),
+                        sensors::pressure_bar(v)
+                    );
                 }
                 let temp = |ratio: Option<f32>| {
                     ratio.filter(|&q| !sensors::ntc_sensor_fault(q)).map(sensors::ntc_temp_c)
