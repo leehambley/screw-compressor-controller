@@ -7,11 +7,27 @@ drive at the right speed, watches the temperatures, and has a touch screen for
 the operator.
 
 <p align="center">
-  <img src="docs/images/ui-running.png" width="320" alt="The operator screen while running: pressure 7.9 bar, setpoint 8.0, 2870 rpm">
+  <img src="https://img.shields.io/badge/firmware-Rust%20%7C%20no__std-b7410e?logo=rust" alt="Rust, no_std">
+  <img src="https://img.shields.io/badge/MCU-ESP32--S3-e7352c?logo=espressif&logoColor=white" alt="ESP32-S3">
+  <img src="https://img.shields.io/badge/UI-Slint-2379f4" alt="Slint">
+  <img src="https://img.shields.io/badge/CAD-KiCad%20%7C%20FreeCAD-314cb0" alt="KiCad and FreeCAD">
 </p>
 
-*The operator screen (480×480). Rendered from the real UI source with the same
-renderer and fonts the board uses; see [Previewing the UI](#previewing-the-ui).*
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/images/ui-running.png" alt="The operator screen while running"><br><sub><b>The screen</b>: 480×480 touch UI</sub></td>
+    <td align="center" width="33%"><img src="docs/images/housing-iso.png" alt="Isometric drawing of the housing"><br><sub><b>The housing</b>: FreeCAD, drawn with stepline</sub></td>
+    <td align="center" width="33%"><img src="docs/images/piggyback-iso.png" alt="3D render of the piggyback board"><br><sub><b>The piggyback</b>: sensors, valves, safety</sub></td>
+  </tr>
+</table>
+
+*The screen is rendered from the real UI source with the same renderer and fonts
+the board uses; see [Previewing the UI](#previewing-the-ui).*
+
+**Contents:** [The machine](#the-machine) · [Hardware](#hardware) ·
+[Housing](#housing) · [Wiring](#wiring) · [VFD settings](#vfd-settings-sako-ski-70) ·
+[The screen](#the-screen) · [Firmware](#firmware) · [Status](#status) ·
+[Repository layout](#repository-layout) · [Drawings with stepline](#drawings-with-stepline)
 
 ## The machine
 
@@ -90,6 +106,28 @@ The piggyback screws to the back of the Waveshare on four 20 mm M2.5 standoffs:
                 ||  4x M2.5 standoffs, 20 mm
            [ piggyback 100 x 80, parts facing away from the display ]
 ```
+
+### Housing
+
+<p align="center">
+  <img src="docs/images/housing-iso.png" width="46%" alt="Housing, seen from above">
+  <img src="docs/images/housing-iso-underside.png" width="46%" alt="Housing, seen from below">
+</p>
+
+The housing is modelled in [FreeCAD](https://www.freecad.org) 26 (PartDesign:
+pad, fillet, chamfer, pockets) and lives in [`Housing/`](Housing/):
+
+| | |
+|---|---|
+| Overall | 147.8 × 147.8 mm flange, 52 mm deep, open underneath, thin walls |
+| Mounting | four Ø10 mm holes in the flange corners, on a 143.4 mm square |
+| Top face | a stepped rectangular opening, with a few small Ø2 mm holes around it |
+| Walls | rectangular slots, and four Ø3 mm holes, one on each side |
+| Files | [`Adapter Place ES3000.FCStd`](Housing/Adapter%20Place%20ES3000.FCStd) (the model), [`adapter-place-ES3000.step`](Housing/adapter-place-ES3000.step) (exchange format) |
+
+The drawings above are made from the STEP file with
+[stepline](#drawings-with-stepline): orthographic isometric, a heavy outline and
+a flat grey on the shadow side, like a parts catalogue.
 
 ### Wiring
 
@@ -203,12 +241,29 @@ sequence, with named registers).
 | [`Piggyback/`](Piggyback/) | the piggyback board: KiCad project, JLCPCB production files, notes |
 | [`Main/`](Main/) | the original controller board, for the retired ESP32-C6 and Nextion design |
 | [`THT/`](THT/) | a through-hole version of the breadboard controller, for hand soldering |
+| [`Housing/`](Housing/) | the housing: FreeCAD model and STEP export |
 | [`docs/`](docs/) | images used in this README |
-| [`tools/`](tools/) | `ui-preview`, which renders the UI to PNG |
+| [`tools/ui-preview/`](tools/ui-preview/) | renders the UI to PNG with the board's own renderer |
+| [`tools/stepline/`](tools/stepline/) | STEP to isometric line-drawing renderer, also on [its own](https://github.com/leehambley/stepline) |
 
 The project started on an ESP32-C6 with a Nextion display. It moved to the
 Waveshare S3 board in November 2026; the earlier design remains in the git
 history.
+
+## Drawings with stepline
+
+The isometric drawings of the housing come from [stepline](tools/stepline/), a
+small tool that turns any STEP file into a parts-catalogue style line drawing
+(also published on its own: [leehambley/stepline](https://github.com/leehambley/stepline)).
+
+```sh
+uv run --python 3.12 tools/stepline/stepline.py Housing/adapter-place-ES3000.step -o docs/images/housing-iso.png
+uv run --python 3.12 tools/stepline/stepline.py Housing/adapter-place-ES3000.step -o docs/images/housing-iso-underside.png \
+    --azimuth 225 --elevation -35.264
+```
+
+It needs [uv](https://docs.astral.sh/uv/) and Blender on your `PATH`. More
+examples and all the options are in [tools/stepline/README.md](tools/stepline/README.md).
 
 ## Previewing the UI
 

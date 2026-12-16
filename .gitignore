@@ -7,3 +7,5 @@ fp-info-cache
 *.lck
 temp-freerouting.dsn
 __pycache__/
+*.FCBak
+*.FCStd1
